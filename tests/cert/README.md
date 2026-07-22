@@ -1,0 +1,43 @@
+# tests/cert — E2E TLS material
+
+Throwaway PKI for the E2E stack's **replication** TLS (receiver/standby → primary over
+mTLS). Test-only: the CA key is unencrypted and generated on demand; never reuse it.
+
+## Spec
+
+`gen-certs.sh` produces, into `out/` (gitignored), a root CA and two leaf certs signed
+by it. The x509 v3 extensions are the "spec", in `openssl/`:
+
+| file | subject | usage (`openssl/*.cnf`) | used by |
+|---|---|---|---|
+| `ca.crt` / `ca.key` | `CN=wal-listener-e2e root CA` | CA:TRUE, certSign | signs the leaves; trust root (`PGSSLROOTCERT` / `ssl_ca_file`) |
+| `server.crt` / `server.key` | `CN=wal-listener-e2e-pg` | `serverAuth` + SANs `primary,standby,receiver,localhost,127.0.0.1` | primary + standby `ssl_cert_file`/`ssl_key_file` |
+| `repl.crt` / `repl.key` | `CN=repl` | `clientAuth` | receiver + standby client identity; PostgreSQL `cert` auth maps **CN → the `repl` role** |
+
+One server cert covers primary + standby (they share the pg image). One client cert
+(`CN=repl`) is the identity both the receiver and the standby present — connecting as
+user `repl`, which `hostssl ... cert` maps from the CN.
+
+## Generate
+
+```bash
+./gen-certs.sh            # writes out/ (idempotent; reuses if present)
+FORCE=1 ./gen-certs.sh    # regenerate
+```
+
+`tests/e2e/conftest.py` runs this automatically before building images, then stages
+`out/` into the Docker build context. Because this daemon can't bind-mount host paths,
+the certs are **baked** into the images (pg → `/etc/pg-tls/`, receiver →
+`/etc/walg/tls/`) with per-image ownership + `0600` keys.
+
+## What uses them (environment wiring)
+
+- **primary** — `ssl=on`, `ssl_cert_file`/`ssl_key_file`/`ssl_ca_file` at `/etc/pg-tls/`;
+  `pg_hba` `hostssl … repl … cert` (client-cert auth, CN=repl).
+- **standby** — connects to the primary with `sslmode=verify-ca` + the `repl` client
+  cert (base backup + streaming).
+- **receiver** — `PGSSLMODE=verify-ca` + `PGSSLROOTCERT`/`PGSSLCERT`/`PGSSLKEY` at
+  `/etc/walg/tls/`, streaming as `repl` over mTLS.
+
+Control-API mTLS (`WAL_LISTENER_CONTROL_*`) is a later phase; the CA here is the
+natural root to extend with a control server cert + CN-pinned client cert.

@@ -1,0 +1,8 @@
+# Keep the build context small/clean for docker/Dockerfile.
+target/
+.git/
+# Not needed to build the wal-listener binary; tests/e2e/.venv is large + has
+# absolute-path shebangs. Keeps the receiver image build (also reused by the E2E) lean.
+tests/
+operator/
+docs/
