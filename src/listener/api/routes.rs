@@ -1,0 +1,338 @@
+//! Request routing, the `/v1/*` handlers, and their request/response types.
+//!
+//! Endpoints (base `/v1`): `GET /v1/status` (the CP's promote gate),
+//! `POST /v1/upload` (push the retained tail to the DR-tail S3 lane — see
+//! [`crate::listener::uploader`]), and `POST /v1/connect` (re-target the receiver
+//! hot path at a primary without a restart).
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::{Method, Request, Response, StatusCode};
+use serde::Deserialize;
+
+use super::ApiState;
+use crate::listener::Retarget;
+use walrus::pg::backup::{format_pg_lsn, parse_pg_lsn};
+
+/// `POST /v1/upload` body. `fromLsn` is the candidate's replay start (the
+/// standby's `pg_last_wal_receive_lsn`); we anchor the upload there so stale low
+/// cruft can't truncate the run. `toLsn` is the gate.
+#[derive(Deserialize)]
+struct UploadReq {
+    #[serde(rename = "fromLsn", default)]
+    from_lsn: Option<String>,
+    #[serde(rename = "toLsn")]
+    to_lsn: String,
+}
+
+/// `POST /v1/connect` body: the primary the receiver should stream from.
+#[derive(Deserialize)]
+struct ConnectReq {
+    host: String,
+    #[serde(default)]
+    port: Option<String>,
+}
+
+pub(super) async fn route(
+    req: Request<Incoming>,
+    state: Arc<ApiState>,
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    let resp = match (req.method(), req.uri().path()) {
+        (&Method::GET, "/v1/status") => {
+            let lsn =
+                format_pg_lsn(state.shared_state.fsyncd_lsn.load(Ordering::Acquire)).to_string();
+            json(
+                StatusCode::OK,
+                serde_json::json!({ "lastAcceptedLsn": lsn }),
+            )
+        }
+        (&Method::POST, "/v1/upload") => upload(req, &state).await,
+        (&Method::POST, "/v1/connect") => connect(req, &state).await,
+        _ => json(StatusCode::NOT_FOUND, serde_json::json!({})),
+    };
+    Ok(resp)
+}
+
+/// Push the retained tail up to `toLsn` to the DR-tail S3 lane and report the
+/// durable+contiguous gate the CP should promote at. `409` when `toLsn` is past
+/// our fsync frontier; `500` when DR-tail S3 isn't configured.
+async fn upload(req: Request<Incoming>, state: &ApiState) -> Response<Full<Bytes>> {
+    let body = match req.into_body().collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(e) => {
+            return json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": format!("read body: {e}") }),
+            );
+        }
+    };
+    let parsed: UploadReq = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            return json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": format!("bad json: {e}") }),
+            );
+        }
+    };
+    let to_lsn = match parse_pg_lsn(&parsed.to_lsn) {
+        Ok(l) => l,
+        Err(e) => {
+            return json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": format!("bad toLsn: {e}") }),
+            );
+        }
+    };
+    // fromLsn is the candidate's replay start; absent/blank → 0 (no anchor).
+    let from_lsn = match parsed.from_lsn.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => match parse_pg_lsn(s) {
+            Ok(l) => l,
+            Err(e) => {
+                return json(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": format!("bad fromLsn: {e}") }),
+                );
+            }
+        },
+        None => 0,
+    };
+
+    // The gate must not exceed what we've durably fsync'd: if asked for more, the
+    // CP is ahead of our frontier — report the frontier so it backs off. (Checked
+    // before the S3-config gate so a legitimate 409 isn't masked as a 500.)
+    let frontier = state.shared_state.fsyncd_lsn.load(Ordering::Acquire);
+    if to_lsn > frontier {
+        return json(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "lastAcceptedLsn": format_pg_lsn(frontier).to_string(),
+            }),
+        );
+    }
+
+    let Some(uploader) = state.uploader.clone() else {
+        return json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({
+                "error": "dr-tail S3 delivery not configured: set WALG_S3_PREFIX (+ AWS creds) on the receiver"
+            }),
+        );
+    };
+
+    match uploader.upload_tail(from_lsn, to_lsn).await {
+        Ok((n, durable)) => json(
+            StatusCode::OK,
+            serde_json::json!({ "pushedThroughLsn": format_pg_lsn(durable).to_string(), "segments": n }),
+        ),
+        Err(e) => json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": format!("dr-tail upload: {e:#}") }),
+        ),
+    }
+}
+
+/// Re-target the hot path at the given primary without restarting — preserving
+/// the in-memory fsync frontier so the promote fastpath keeps trusting it. The
+/// receiver just connects to wherever it's told; it doesn't need to know why.
+/// Reports the current durable frontier.
+async fn connect(req: Request<Incoming>, state: &ApiState) -> Response<Full<Bytes>> {
+    let body = match req.into_body().collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(e) => {
+            return json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": format!("read body: {e}") }),
+            );
+        }
+    };
+    let parsed: ConnectReq = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            return json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": format!("bad json: {e}") }),
+            );
+        }
+    };
+    if parsed.host.is_empty() {
+        return json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "host is required" }),
+        );
+    }
+    let port: u16 = parsed
+        .port
+        .as_deref()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(5432);
+
+    // Re-target the hot path: store the new primary. The tokio-free recv loop
+    // picks it up by polling this slot on its next recv-timeout tick (it can't
+    // await a cross-runtime `Notify`), then breaks the stream and reconnects.
+    *state.shared_state.retarget.lock().expect("retarget mutex") = Some(Retarget {
+        host: parsed.host,
+        port,
+    });
+
+    let frontier = state.shared_state.fsyncd_lsn.load(Ordering::Acquire);
+    json(
+        StatusCode::OK,
+        serde_json::json!({ "lastAcceptedLsn": format_pg_lsn(frontier).to_string() }),
+    )
+}
+
+fn json(status: StatusCode, body: serde_json::Value) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .expect("static response is valid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ApiState, serve};
+    use crate::listener::SharedState;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use tokio::net::TcpListener;
+
+    async fn serve_state(state: Arc<ApiState>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, state, None));
+        addr
+    }
+
+    #[tokio::test]
+    async fn status_serves_the_durable_frontier() {
+        let shared_state = Arc::new(SharedState::default());
+        shared_state.fsyncd_lsn.store(0x16B3750, Ordering::Release); // 0/16B3750
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state,
+            uploader: None,
+        }))
+        .await;
+
+        let body = reqwest::get(format!("http://{addr}/v1/status"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["lastAcceptedLsn"], "0/16B3750");
+    }
+
+    #[tokio::test]
+    async fn unknown_path_is_404() {
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state: Arc::new(SharedState::default()),
+            uploader: None,
+        }))
+        .await;
+        let status = reqwest::get(format!("http://{addr}/nope"))
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, 404);
+    }
+
+    #[tokio::test]
+    async fn upload_409_when_asked_past_the_frontier() {
+        let shared_state = Arc::new(SharedState::default());
+        shared_state.fsyncd_lsn.store(0x1000, Ordering::Release); // 0/1000
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state,
+            uploader: None,
+        }))
+        .await;
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/upload"))
+            .body(r#"{"toLsn":"0/2000"}"#) // past the 0/1000 frontier
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 409);
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["lastAcceptedLsn"], "0/1000");
+    }
+
+    #[tokio::test]
+    async fn upload_500_when_s3_not_configured() {
+        let shared_state = Arc::new(SharedState::default());
+        shared_state.fsyncd_lsn.store(0x2000, Ordering::Release);
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state,
+            uploader: None, // dr-tail S3 disabled
+        }))
+        .await;
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/upload"))
+            .body(r#"{"toLsn":"0/1000"}"#) // within frontier → reaches the dr gate
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 500);
+    }
+
+    #[tokio::test]
+    async fn upload_400_on_bad_json() {
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state: Arc::new(SharedState::default()),
+            uploader: None,
+        }))
+        .await;
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/upload"))
+            .body("not json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn connect_retargets_and_reports_frontier() {
+        let shared_state = Arc::new(SharedState::default());
+        shared_state.fsyncd_lsn.store(0x3000, Ordering::Release); // 0/3000
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state: shared_state.clone(),
+            uploader: None,
+        }))
+        .await;
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/connect"))
+            .body(r#"{"host":"10.0.0.9","port":"5433"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["lastAcceptedLsn"], "0/3000");
+        // the re-target was recorded for the hot path to apply
+        let rt = shared_state.retarget.lock().unwrap().clone().unwrap();
+        assert_eq!(rt.host, "10.0.0.9");
+        assert_eq!(rt.port, 5433);
+    }
+
+    #[tokio::test]
+    async fn connect_400_without_host() {
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state: Arc::new(SharedState::default()),
+            uploader: None,
+        }))
+        .await;
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/connect"))
+            .body(r#"{"host":""}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+}

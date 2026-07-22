@@ -1,0 +1,181 @@
+# wal-listener E2E: MinIO (S3) + a PG18 sync pair (primary + streaming
+# standby) + the wal-listener receiver, all on the same docker network.
+#
+# conftest.py builds the images before `docker compose up` (the receiver from the
+# production docker/Dockerfile + a procps overlay; a pg image with the walrus CLI), so
+# services reference tags only. Tests reach services by compose-network container IP.
+#
+
+name: walg-e2e
+
+x-s3-env:
+  # walrus (archive_command) + the receiver both talk to MinIO via these.
+  &s3-env
+  AWS_ACCESS_KEY_ID: walg
+  AWS_SECRET_ACCESS_KEY: walg-secret
+  AWS_REGION: us-east-1
+  AWS_ENDPOINT_URL: http://minio:9000
+  WALG_S3_FORCE_PATH_STYLE: "true"
+  WALG_S3_PREFIX: s3://walg/cluster
+
+services:
+  minio:
+    image: minio/minio:latest # pin to a release that passes the Phase-0 conditional-PUT gate
+    command: server /data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: walg
+      MINIO_ROOT_PASSWORD: walg-secret
+    # Ephemeral host ports (conftest resolves them) — this box/CI runners already use
+    # 5432/5433/9000, so fixed publishing collides.
+    ports:
+      - "9000"
+    healthcheck:
+      test: [ "CMD", "mc", "ready", "local" ]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # One-shot: create the archive bucket, then exit. Gates the primary's archiver.
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        mc alias set local http://minio:9000 walg walg-secret &&
+        mc mb --ignore-existing local/walg &&
+        echo "bucket ready"
+    restart: "no"
+
+  primary:
+    image: walg-e2e/pg:test
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *s3-env
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+      # initdb runs 10-ha.sh under this; keeps the archiver env visible to it.
+      PGDATA: /var/lib/postgresql/data/pgdata
+    command:
+      - postgres
+      # Fixed WAL/archival/quorum config. Values that need a restart are fine here
+      # (they're applied at main-server start, after initdb).
+      - -c
+      - wal_level=replica
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=walrus wal-push %p
+      - -c
+      - synchronous_commit=on
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - listen_addresses=*
+      - -c
+      - hot_standby=on
+      # TLS: serve SSL from the baked server cert and verify client certs against the
+      # test CA (10-ha.sh opens hostssl cert-auth for repl).
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/etc/pg-tls/server.crt
+      - -c
+      - ssl_key_file=/etc/pg-tls/server.key
+      - -c
+      - ssl_ca_file=/etc/pg-tls/ca.crt
+    # initdb scripts are baked into walg-e2e/pg:test (this daemon won't bind-mount).
+    ports:
+      - "5432"
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres" ]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  standby:
+    image: walg-e2e/pg:test
+    depends_on:
+      primary:
+        condition: service_healthy
+    environment:
+      <<: *s3-env
+      PGDATA: /var/lib/postgresql/data/pgdata
+      # Base backup + streaming connect to the primary over mTLS as repl.
+      PGSSLMODE: verify-ca
+      PGSSLROOTCERT: /etc/pg-tls/ca.crt
+      PGSSLCERT: /etc/pg-tls/repl.crt
+      PGSSLKEY: /etc/pg-tls/repl.key
+    # pg_basebackup from primary (application_name=standby), then start in standby mode.
+    entrypoint: [ "/bin/bash", "/opt/e2e/standby-entrypoint.sh" ]
+    ports:
+      - "5432"
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  # Seed the receiver's TLS ca and certs
+  cert-init:
+    image: walg-e2e/cert-seed:test
+    volumes:
+      - certs:/etc/walg/tls
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        cp /seed/repl.crt    /etc/walg/tls/client.crt
+        cp /seed/repl.key    /etc/walg/tls/client.key
+        cp /seed/ca.crt      /etc/walg/tls/server-ca.crt
+        cp /seed/ca.crt      /etc/walg/tls/ca.crt
+        cp /seed/control.crt /etc/walg/tls/control.crt
+        cp /seed/control.key /etc/walg/tls/control.key
+        chown -R 10001:10001 /etc/walg/tls
+        chmod 600 /etc/walg/tls/*.key
+
+  receiver:
+    image: walg-e2e/receiver:test
+    depends_on:
+      primary:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      cert-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *s3-env
+      # Primary connection over mTLS.
+      WAL_LISTENER_PRIMARY_HOST: primary
+      WAL_LISTENER_PRIMARY_USER: repl
+      WAL_LISTENER_SLOT_NAME: receiver
+      # Control API mTLS (default): serve the control cert and require a client cert.
+      WAL_LISTENER_CONTROL_PORT: "8444"
+      WAL_LISTENER_CONTROL_TLS_CERT: /etc/walg/tls/control.crt
+      WAL_LISTENER_CONTROL_TLS_KEY: /etc/walg/tls/control.key
+      WAL_LISTENER_CONTROL_CLIENT_CA: /etc/walg/tls/ca.crt
+      WAL_LISTENER_CONTROL_CLIENT_CN: wal-listener-cp
+      # Small retention budget so the back-pressure / fallback can be tested
+      # (128 MiB = 8 segments).
+      WAL_LISTENER_MAX_RETAINED_BYTES: "134217728"
+      WALG_LOG_LEVEL: info
+    restart: on-failure
+    # Run under Docker's init (tini) so wal-listener is not PID 1.
+    # allows testiing crash using pkill
+    init: true
+    volumes:
+      - certs:/etc/walg/tls:ro
+    ports:
+      - "8444"
+
+volumes:
+  certs:

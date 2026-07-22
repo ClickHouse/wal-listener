@@ -1,0 +1,28 @@
+name: e2e
+
+on:
+  push:
+    branches: [main]
+  pull_request:        # covers pushes to a PR branch (synchronize) — one run per push
+  workflow_dispatch:
+
+# End-to-end tests (tests/e2e): a docker-compose stack — MinIO (S3) + a PG18
+# synchronous pair (primary + streaming standby) + the wal-listener receiver — driven
+# by pytest.
+jobs:
+  phase0:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: wal-listener
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: install harness deps
+        run: pip install -r wal-listener/tests/e2e/requirements.txt
+              
+      - name: run E2E (build images, up stack, smoke + fault scenarios)
+        working-directory: wal-listener/tests/e2e
+        run: pytest -s

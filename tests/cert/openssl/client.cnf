@@ -1,0 +1,6 @@
+# x509 v3 extensions for the E2E replication client certificate. clientAuth; the
+# Subject CN carries the identity PostgreSQL's `cert` auth maps to a role (CN=repl).
+[v3_client]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = clientAuth

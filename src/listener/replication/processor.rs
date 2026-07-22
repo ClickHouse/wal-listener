@@ -1,0 +1,422 @@
+//! The processor streams Postgres WAL as a synchronous standby: recv a WAL frame
+//! → write it to the local segment file → `fdatasync` → ack the flushed LSN.
+//!
+//! Operates in 2 modes (controlled by control loop):
+//! - Regular (batch) mode - Buffer BATCH_WINDOW of WAL for a single fsync,
+//!   reports flushed LSN after fsync (up to BATCH_WINDOW additional delay)
+//! - Sole quorum acker, fsync' every blockm keeping flushed LSN advance
+//!   without delay for fast primary commit.
+//!
+//! Runs in a fully synchnronous loop to minimize dispatching overhead.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+
+use super::{STATUS_UPDATE_INTERVAL, SyncReplicationConn, WalEvent, WalRecv};
+use crate::listener::SharedState;
+use crate::listener::localstore::SyncSegmentWriter;
+use walrus::pg::backup::format_pg_lsn;
+use walrus::pg::replication::conn::PgConfig;
+
+/// Backoff between reconnect attempts while a primary is unreachable.
+const RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Batch-accumulation window for 2-acker mode: when the standby is the pacing
+/// acker (`sole_acker == false`). Skipped in sole-acker mode.
+const BATCH_WINDOW: Duration = Duration::from_millis(2);
+
+/// Round an LSN down to its segment boundary.
+fn align(lsn: u64, seg_size: u64) -> u64 {
+    lsn - (lsn % seg_size)
+}
+
+/// Hot-path batch instrumentation: the recent (windowed) frames coalesced per
+/// fsync, logged every `BATCH_STATS_EVERY` fsyncs so ops can confirm the 2-acker
+/// window is coalescing (≈1.0 in sole-acker, several in 2-acker).
+static BATCH_FSYNCS: AtomicU64 = AtomicU64::new(0);
+static BATCH_FRAMES: AtomicU64 = AtomicU64::new(0);
+static BATCH_LOG_FSYNCS: AtomicU64 = AtomicU64::new(0);
+static BATCH_LOG_FRAMES: AtomicU64 = AtomicU64::new(0);
+const BATCH_STATS_EVERY: u64 = 32768;
+
+fn record_batch_stats(frames: u64, sole_acker: bool) {
+    let tf = BATCH_FRAMES.fetch_add(frames, Ordering::Relaxed) + frames;
+    let tb = BATCH_FSYNCS.fetch_add(1, Ordering::Relaxed) + 1;
+    if tb.is_multiple_of(BATCH_STATS_EVERY) {
+        let lf = BATCH_LOG_FRAMES.swap(tf, Ordering::Relaxed);
+        let lb = BATCH_LOG_FSYNCS.swap(tb, Ordering::Relaxed);
+        tracing::info!(
+            target = "wal_receive",
+            "batch_stats recent_frames_per_fsync={:.2} sole_acker={sole_acker}",
+            (tf - lf) as f64 / (tb - lb).max(1) as f64,
+        );
+    }
+}
+
+/// Outcome of one streaming session (one primary connection).
+enum SessionEnd {
+    Shutdown,
+    Retarget,
+}
+
+pub(crate) struct WalProcessor {
+    /// Local directory that holds retained + partial WAL segments and history files
+    archive_dir: PathBuf,
+    /// The primary connection parameters; mutated on re-target (primary failover)
+    cfg: PgConfig,
+    /// Physical replication slot name
+    slot_name: String,
+    /// WAL segment size
+    seg_size: u64,
+    /// The lock-free variables shared with the control loop
+    shared_state: Arc<SharedState>,
+    /// SIGINT/SIGTERM flag to terminate the hot loop
+    shutdown: Arc<AtomicBool>,
+}
+
+impl WalProcessor {
+    pub(crate) fn new(
+        archive_dir: PathBuf,
+        cfg: PgConfig,
+        slot_name: String,
+        seg_size: u64,
+        shared_state: Arc<SharedState>,
+        shutdown: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            archive_dir,
+            cfg,
+            slot_name,
+            seg_size,
+            shared_state,
+            shutdown,
+        }
+    }
+
+    pub(crate) fn run(mut self, initial_start_lsn: u64) -> Result<()> {
+        // Resume point, aligned down to its segment boundary.
+        let start = align(initial_start_lsn, self.seg_size);
+        self.shared_state.fsyncd_lsn.store(start, Ordering::Release);
+
+        let mut writer = SyncSegmentWriter::new(1, self.archive_dir.clone(), self.seg_size, start)?;
+
+        // Main receiver loop. Re-connect on disconnections or re-target
+        // and invoke the a single session loop
+        'session: loop {
+            if self.shutdown_requested() {
+                break 'session;
+            }
+
+            // 1. Apply a pending re-target (failover) to the connect params.
+            if let Some(rt) = self.shared_state.retarget.lock().unwrap().take() {
+                tracing::info!(
+                    target = "wal_receive",
+                    "re-targeting primary to {}:{}",
+                    rt.host,
+                    rt.port
+                );
+                self.cfg.host = rt.host;
+                self.cfg.port = rt.port;
+            }
+
+            // 2. Connect + ensure the slot; retry with backoff while unreachable.
+            let mut conn = match self.connect() {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(
+                        target = "wal_receive",
+                        "connect to {}:{} failed: {e:#}; retrying",
+                        self.cfg.host,
+                        self.cfg.port
+                    );
+                    self.sleep_interruptible(RECONNECT_BACKOFF);
+                    continue 'session;
+                }
+            };
+
+            // 3. Resolve the stream timeline for our resume frontier
+            let frontier = self.shared_state.fsyncd_lsn.load(Ordering::Acquire);
+            let mut timeline = match conn.identify_timeline(frontier) {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!(
+                        target = "wal_receive",
+                        "identify timeline on {}:{} failed: {e:#}; retrying",
+                        self.cfg.host,
+                        self.cfg.port
+                    );
+                    self.sleep_interruptible(RECONNECT_BACKOFF);
+                    continue 'session;
+                }
+            };
+
+            // 4. Re-point the writer to the new timeline
+            let mut next_start = align(frontier, self.seg_size);
+            writer.reset_for_timeline(timeline, next_start);
+            tracing::info!(
+                target = "wal_receive",
+                "streaming from {}:{} timeline {timeline} at {}",
+                self.cfg.host,
+                self.cfg.port,
+                format_pg_lsn(next_start),
+            );
+
+            // 5. Stream until the session ends, then loop to reconnect.
+            match self.run_session(&mut conn, &mut writer, &mut timeline, &mut next_start) {
+                Ok(SessionEnd::Shutdown) => break 'session,
+                Ok(SessionEnd::Retarget) => {
+                    tracing::info!(target = "wal_receive", "connect: re-target requested")
+                }
+                Err(e) => tracing::warn!(
+                    target = "wal_receive",
+                    "stream session ended: {e:#}; reconnecting"
+                ),
+            }
+
+            // 6. Retain the in-flight partial.
+            writer.finalize_partial(&self.shared_state.fsyncd_lsn)?;
+        }
+
+        // Graceful shutdown: flush the tail.
+        writer.finalize_partial(&self.shared_state.fsyncd_lsn)?;
+        Ok(())
+    }
+
+    /// Open the replication connection and ensure the slot exists.
+    fn connect(&self) -> Result<SyncReplicationConn> {
+        tracing::info!(
+            target = "wal_receive",
+            "connecting to {}:{} as {} (db={})",
+            self.cfg.host,
+            self.cfg.port,
+            self.cfg.user,
+            self.cfg.database
+        );
+        let mut conn = SyncReplicationConn::connect(&self.cfg, STATUS_UPDATE_INTERVAL)?;
+        conn.create_physical_replication_slot(&self.slot_name)?;
+        Ok(conn)
+    }
+
+    /// Stream one primary connection across timeline switches until the stream
+    /// breaks, a re-target is requested, or shutdown.
+    fn run_session(
+        &self,
+        conn: &mut SyncReplicationConn,
+        writer: &mut SyncSegmentWriter,
+        timeline: &mut u32,
+        next_start: &mut u64,
+    ) -> Result<SessionEnd> {
+        conn.start_replication(Some(self.slot_name.as_str()), *next_start, *timeline)?;
+
+        let mut pending_event: Option<WalRecv> = None;
+        loop {
+            let (write, flush) = self.status_lsns(writer);
+            let event = match pending_event.take() {
+                // Process already pending event from the previous iteration
+                Some(ev) => ev,
+
+                // Wait for the next event from the transport, pass write and flush
+                // LSN to report to the transport
+                None => conn.recv_wal(write, flush)?,
+            };
+
+            match event {
+                WalRecv::Timeout => {
+                    // Stream quiet (recv_wal already ticked the keepalive if due):
+                    // poll signals.
+                    if self.shutdown_requested() {
+                        tracing::info!(target = "wal_receive", "shutdown signal received");
+                        return Ok(SessionEnd::Shutdown);
+                    }
+                    if self.shared_state.retarget.lock().unwrap().is_some() {
+                        tracing::info!(target = "wal_receive", "re-target pending; ending session");
+                        return Ok(SessionEnd::Retarget);
+                    }
+                }
+                WalRecv::Event(WalEvent::TimelineSwitch) => {
+                    // Server closed CopyOut: finalize + retain the partial, advance
+                    // the timeline, re-point the writer, and restart the stream.
+                    tracing::info!(
+                        target = "wal_receive",
+                        "server closed CopyOut (timeline switch)"
+                    );
+                    conn.end_copy()?;
+                    let restart = writer
+                        .finalize_partial(&self.shared_state.fsyncd_lsn)?
+                        .unwrap_or_else(|| writer.write_position());
+                    *timeline += 1;
+                    *next_start = align(restart, self.seg_size);
+                    writer.reset_for_timeline(*timeline, *next_start);
+                    tracing::info!(
+                        target = "wal_receive",
+                        "switched to timeline {}, restarting at {}",
+                        *timeline,
+                        format_pg_lsn(*next_start),
+                    );
+                    // Re-open the stream on the new timeline and keep receiving.
+                    conn.start_replication(Some(self.slot_name.as_str()), *next_start, *timeline)?;
+                }
+                WalRecv::Event(WalEvent::Wal { start_lsn, data }) => {
+                    // Write the first received frame
+                    writer.write(start_lsn, &data)?;
+                    let mut frames = 1u64;
+
+                    // Accumulate the rest of the batch, saving the last event from
+                    // the stresm for the next outer loop iteration.
+                    pending_event =
+                        Some(self.process_batch(conn, writer, write, flush, &mut frames)?);
+
+                    // Fsync batch and report receive/flush LSN
+                    writer.sync(&self.shared_state.fsyncd_lsn)?;
+                    let (write, flush) = self.status_lsns(writer);
+                    conn.report_durable(write, flush)?;
+
+                    // Report the batch into the frames-per-fsync instrumentation.
+                    record_batch_stats(
+                        frames,
+                        self.shared_state.sole_acker.load(Ordering::Relaxed),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Accumulate a group-fsync batch:
+    /// - drain everything already buffered
+    /// - wait up to [`BATCH_WINDOW`] in the sole acker mode
+    ///
+    /// Returns the event that ended accumulation
+    fn process_batch(
+        &self,
+        conn: &mut SyncReplicationConn,
+        writer: &mut SyncSegmentWriter,
+        write: u64,
+        flush: u64,
+        frames: &mut u64,
+    ) -> Result<WalRecv> {
+        // Drain everything already buffered from the last read (both modes). A
+        // CopyDone here ends the batch immediately — the caller re-dispatches it.
+        while let Some(ev) = conn.recv_buffered_wal(write, flush)? {
+            match ev {
+                WalEvent::Wal { start_lsn, data } => {
+                    writer.write(start_lsn, &data)?;
+                    *frames += 1;
+                }
+                WalEvent::TimelineSwitch => return Ok(WalRecv::Event(WalEvent::TimelineSwitch)),
+            }
+        }
+
+        // Sole-acker: every commit blocks on our ack, so we fsync per frame — there is
+        // no window to wait in. Report "no more frames" so the caller flushes now.
+        if self.shared_state.sole_acker.load(Ordering::Relaxed) {
+            return Ok(WalRecv::Timeout);
+        }
+
+        // Batch mode
+        let deadline = Instant::now() + BATCH_WINDOW;
+        conn.set_read_timeout(BATCH_WINDOW)?;
+        let buffer_result = loop {
+            if Instant::now() >= deadline {
+                break WalRecv::Timeout;
+            }
+            match conn.recv_wal(write, flush)? {
+                WalRecv::Event(WalEvent::Wal { start_lsn, data }) => {
+                    writer.write(start_lsn, &data)?;
+                    *frames += 1;
+                }
+                ev => break ev,
+            }
+        };
+        conn.set_read_timeout(STATUS_UPDATE_INTERVAL)?;
+        Ok(buffer_result)
+    }
+
+    /// The `(write, flush)` LSNs to report in a standby status update. `flush` is the
+    /// fsync'd durable frontier, capped by the backpressure set by the disk manager.
+    fn status_lsns(&self, writer: &SyncSegmentWriter) -> (u64, u64) {
+        let write = writer.write_position();
+        let flush = self
+            .shared_state
+            .fsyncd_lsn
+            .load(Ordering::Acquire)
+            .min(self.shared_state.ack_ceiling.load(Ordering::Relaxed))
+            .min(write);
+        (write, flush)
+    }
+
+    /// Sleep up to `dur`, waking early on shutdown or a pending re-target.
+    fn sleep_interruptible(&self, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline {
+            if self.shutdown_requested() || self.shared_state.retarget.lock().unwrap().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50).min(deadline - Instant::now()));
+        }
+    }
+
+    /// Whether a SIGINT/SIGTERM has been observed.
+    fn shutdown_requested(&self) -> bool {
+        self.shutdown.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A minimal processor for exercising `self`-only helpers like `status_lsns`;
+    /// the connection params are dummies (nothing here connects).
+    fn processor_for(shared_state: Arc<SharedState>) -> WalProcessor {
+        use walrus::pg::replication::tls::{SslMode, TlsParams};
+        WalProcessor {
+            archive_dir: PathBuf::from("."),
+            cfg: PgConfig {
+                host: "localhost".into(),
+                port: 5432,
+                user: "u".into(),
+                password: None,
+                database: "d".into(),
+                application_name: "walrus".into(),
+                sslmode: SslMode::Disable,
+                tls: TlsParams::default(),
+            },
+            slot_name: "test".into(),
+            seg_size: 16,
+            shared_state,
+            shutdown: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn status_lsns_caps_flush_at_ceiling_and_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = SyncSegmentWriter::new(1, dir.path().to_path_buf(), 16, 0).unwrap();
+        w.write(0, &[0xAB; 8]).unwrap(); // received/write position = 8
+        let shared_state = Arc::new(SharedState::default());
+        shared_state.fsyncd_lsn.store(6, Ordering::Release);
+        let r = processor_for(shared_state.clone());
+
+        // no ceiling: flush = min(fsyncd=6, MAX, write=8) = 6
+        let (write, flush) = r.status_lsns(&w);
+        assert_eq!(write, 8);
+        assert_eq!(flush, 6, "flush follows the durable frontier");
+
+        // back-pressure ceiling below the frontier pins the reported flush
+        shared_state.ack_ceiling.store(4, Ordering::Release);
+        assert_eq!(r.status_lsns(&w).1, 4, "ceiling caps the flush");
+
+        // fsyncd ahead of the write position (guarded): flush never exceeds write
+        shared_state.ack_ceiling.store(u64::MAX, Ordering::Release);
+        shared_state.fsyncd_lsn.store(100, Ordering::Release);
+        assert_eq!(
+            r.status_lsns(&w).1,
+            8,
+            "flush never exceeds the received write position"
+        );
+    }
+}
