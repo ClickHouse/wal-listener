@@ -77,3 +77,14 @@ environment — there are no positional arguments. Run these steps:
   ```sh
   wal-listener
   ```
+
+## Known gaps
+
+- **Configurable debug logging** — the log level is fixed via `WALG_LOG_LEVEL`; there is no
+  DEBUG verbosity / per-target config for tracing the hot path or the control plane in production.
+- **Metrics** — no metrics / observability surface (e.g. Prometheus) for the frontier LSN,
+  replication lag, sole-acker state, retained-segment count, or the upload / back-pressure counters.
+- **Graceful-shutdown guard in sole-acker mode** — the receiver does not defer a soft shutdown
+  (SIGTERM) while it is the *sole* synchronous acker, so a k8s pod upgrade / eviction / node move
+  drops the primary's only synchronous acker until the receiver rejoins. It should hold off
+  graceful termination (or report not-ready) while in sole-acker mode.
