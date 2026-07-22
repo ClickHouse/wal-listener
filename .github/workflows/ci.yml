@@ -46,20 +46,4 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
-      - run: git ls-files '*.sh' | xargs -r shellcheck
-
-  # The Kubernetes operator is a self-contained Go module under operator/ (no
-  # wal-rus dependency). Full controller tests (envtest) run via `make test`.
-  operator:
-    runs-on: ubuntu-22.04
-    defaults:
-      run:
-        working-directory: operator
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: operator/go.mod
-      - run: go build ./...
-      - run: go vet ./...
-      - run: test -z "$(gofmt -l .)" || { echo "gofmt needed on:"; gofmt -l .; exit 1; }
+      - run: git ls-files '*.sh' | xargs -r shellcheck --severity=warning

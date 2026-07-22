@@ -66,10 +66,10 @@ impl Cli {
     /// `listener::WAL_SEGMENT_SIZE` constant (16 MiB), so there is no pre-run
     /// `segment::configure` step or server round-trip to resolve it.
     ///
-    /// The slot name is required (`WAL_LISTENER_SLOT_NAME`): the primary lists this
-    /// receiver in synchronous_standby_names by it, and the receiver must connect with
-    /// application_name == slot_name to be counted in the ANY-1 quorum (wal-rus's
-    /// PgConfig otherwise defaults to the generic "walrus", which never matches).
+    /// The slot name is required (`WAL_LISTENER_SLOT_NAME`). The receiver connects with
+    /// application_name = `WAL_LISTENER_APPLICATION_NAME` (defaulting to the slot name),
+    /// which the primary must list in synchronous_standby_names to count it in the ANY-1
+    /// quorum (wal-rus's PgConfig otherwise defaults to the generic "walrus").
     fn run_listener(self) -> Result<()> {
         // Parse --config into an in-memory source (no setenv); process env overrides it.
         let vars = match self.config.as_deref() {
@@ -96,7 +96,10 @@ impl Cli {
                     .get("WAL_LISTENER_SLOT_NAME")
                     .filter(|s| !s.is_empty())
                     .context("a replication slot name is required: set WAL_LISTENER_SLOT_NAME")?;
-                cfg.application_name = slot_name.clone();
+                cfg.application_name = vars
+                    .get("WAL_LISTENER_APPLICATION_NAME")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| slot_name.clone());
 
                 // Local partials dir + retention budget (back-pressure trigger).
                 let archive_dir = vars
