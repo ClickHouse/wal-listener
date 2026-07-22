@@ -12,6 +12,7 @@
 #     instance/IRSA role (read by walrus / the AWS SDK, unchanged).
 # ENV (optional):
 #   WAL_LISTENER_PRIMARY_PORT (5432), WAL_LISTENER_PRIMARY_DB (postgres),
+#   WAL_LISTENER_APPLICATION_NAME (defaults to the slot name),
 #   WAL_LISTENER_PARTIAL_DIR (/var/lib/walg/partials),
 #   WAL_LISTENER_MAX_RETAINED_BYTES (10 GiB; the back-pressure budget),
 #   WAL_LISTENER_CONTROL_PORT (8444),

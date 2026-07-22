@@ -53,7 +53,9 @@ environment — there are no positional arguments. Run these steps:
   export PGSSLMODE=verify-ca PGSSLROOTCERT=/etc/walg/tls/server-ca.crt
   export PGSSLCERT=/etc/walg/tls/client.crt PGSSLKEY=/etc/walg/tls/client.key
   ```
-- **Configure the slot + local partials dir** (slot must match `synchronous_standby_names`):
+- **Configure the slot + local partials dir** (the receiver joins the quorum as
+  `WAL_LISTENER_APPLICATION_NAME` — optional, defaults to the slot — which must appear in
+  `synchronous_standby_names`):
   ```sh
   export WAL_LISTENER_SLOT_NAME=walg_sync WAL_LISTENER_PARTIAL_DIR=/var/lib/walg/partials
   ```
