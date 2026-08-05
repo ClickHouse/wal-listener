@@ -147,9 +147,6 @@ impl SyncSegmentWriter {
         };
         cur.file.sync_data()?;
         let durable = cur.name.start_lsn(self.seg_size) + cur.bytes_written;
-        // fetch_max, not load-max-store: the frontier must never regress. Equivalent today
-        // (one writer thread owns it), but a load/store pair would silently lose a raise —
-        // i.e. ack WAL as durable that was never synced — if this ever runs concurrently.
         let raised = frontier.fetch_max(durable, Ordering::Release).max(durable);
         Ok(raised)
     }
