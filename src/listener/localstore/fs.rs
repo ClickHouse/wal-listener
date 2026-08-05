@@ -80,9 +80,6 @@ impl DiskFs {
                 name,
             });
         }
-        // Deterministic order (matching `list_complete`'s contract): `read_dir` yields in
-        // filesystem order, which made callers order-dependent — see `timeline_from_lsn`,
-        // where an arbitrary first match could pick a retired timeline.
         out.sort_by_key(|s| (s.name.timeline, s.name.start_lsn(self.seg_size)));
         Ok(out)
     }
