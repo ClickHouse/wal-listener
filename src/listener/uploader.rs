@@ -469,55 +469,6 @@ mod tests {
             .unwrap();
         assert!(got.is_empty());
     }
-
-    /// Retired-timeline partials are the leak: nothing else deletes them (the pruner walks
-    /// complete segments only) and they are excluded from the retention accounting. The
-    /// live timeline's in-flight partial and every completed segment must survive.
-    #[tokio::test]
-    async fn prune_stale_partials_removes_only_retired_timeline_partials() {
-        let dir = tempfile::tempdir().unwrap();
-        let w = |n: &str| std::fs::write(dir.path().join(n), b"x").unwrap();
-
-        w("000000010000000000000003.partial"); // retired tl 1 → remove
-        w("000000020000000000000007.partial"); // retired tl 2 → remove
-        w("000000020000000000000005"); // completed on tl 2 → KEEP (archive material)
-        w("000000030000000000000009.partial"); // live tl 3 in-flight → KEEP
-        w("00000003000000000000000A"); // completed on live tl → KEEP
-        w("00000001.history"); // not a segment → untouched
-
-        let fs = DiskFs::new(dir.path().to_path_buf(), SEG);
-        assert_eq!(fs.prune_stale_partials().await.unwrap(), 2);
-
-        let mut left: Vec<String> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        left.sort();
-        assert_eq!(
-            left,
-            vec![
-                "00000001.history".to_string(),
-                "000000020000000000000005".to_string(),
-                "000000030000000000000009.partial".to_string(),
-                "00000003000000000000000A".to_string(),
-            ]
-        );
-
-        // Idempotent: a second pass finds nothing more to do.
-        assert_eq!(fs.prune_stale_partials().await.unwrap(), 0);
-    }
-
-    /// A single-timeline receiver must never have its in-flight partial collected.
-    #[tokio::test]
-    async fn prune_stale_partials_keeps_everything_on_one_timeline() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("000000010000000000000003"), b"x").unwrap();
-        std::fs::write(dir.path().join("000000010000000000000004.partial"), b"x").unwrap();
-
-        let fs = DiskFs::new(dir.path().to_path_buf(), SEG);
-        assert_eq!(fs.prune_stale_partials().await.unwrap(), 0);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
-    }
 }
 
 #[cfg(test)]

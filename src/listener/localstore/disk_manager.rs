@@ -145,21 +145,10 @@ impl DiskManager {
         frontier: u64,
         current_ceiling: u64,
     ) -> Result<u64> {
-        // 1. Prune `.partial` files abandoned by past timeline switches.
-        match self.disk.prune_stale_partials().await {
-            Ok(0) => {}
-            Ok(n) => tracing::info!(
-                target = "sync_replica",
-                "disk manager pruned {n} stale partial(s) from retired timeline(s)"
-            ),
-            // Do not block other work on this failure
-            Err(e) => tracing::warn!(target = "sync_replica", "stale-partial prune: {e:#}"),
-        }
-
-        // 2. Prune what the primary (or a prior fallback) already made durable.
+        // 1. Prune what the primary (or a prior fallback) already made durable.
         let remaining = self.prune_durable(last_archived).await?;
 
-        // 3. Fallback archival: if the un-archived backlog is too large or too old, the
+        // 2. Fallback archival: if the un-archived backlog is too large or too old, the
         //    primary's archiver has stalled — upload it ourselves.
         let remaining = if self.archiver_fallback_needed(&remaining).await? {
             match self

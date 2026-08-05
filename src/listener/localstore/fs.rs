@@ -87,36 +87,6 @@ impl DiskFs {
         Ok(out)
     }
 
-    /// Remove `.partial` files left behind on old timelines, returning how many deleted
-    pub(crate) async fn prune_stale_partials(&self) -> Result<usize> {
-        let retained = self.list_retained().await?;
-        let Some(live_timeline) = retained.iter().map(|s| s.name.timeline).max() else {
-            return Ok(0);
-        };
-        let mut removed = 0usize;
-        for seg in retained {
-            if seg.name.timeline >= live_timeline {
-                continue;
-            }
-            let is_partial = seg
-                .path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("partial"));
-            if !is_partial {
-                continue; // completed segments on old timelines are legitimate archive material
-            }
-            match fs::remove_file(&seg.path).await {
-                Ok(()) => removed += 1,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("remove stale partial {}", seg.path.display()));
-                }
-            }
-        }
-        Ok(removed)
-    }
-
     /// Complete retained segment files, sorted ascending.
     pub(crate) async fn list_complete(&self) -> Result<Vec<SegmentName>> {
         let mut rd = match fs::read_dir(&self.root).await {
