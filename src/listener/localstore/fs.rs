@@ -87,21 +87,7 @@ impl DiskFs {
         Ok(out)
     }
 
-    /// Remove `.partial` files left behind on RETIRED timelines, returning how many were
-    /// deleted.
-    ///
-    /// Every timeline switch abandons the in-flight partial: the writer finalizes it,
-    /// retains it, then starts a fresh one on the new timeline. Nothing ever collects the
-    /// old file — `prune_durable` walks `list_complete()`, which rejects `.partial` — so
-    /// they accumulate at ~16 MiB per failover, forever, on a node-local disk shared by
-    /// every listener on the node. They are also invisible to the retention budget, which
-    /// is derived from the same complete-only listing, so the budget does not actually
-    /// bound disk use.
-    ///
-    /// Only STRICTLY older timelines are touched: the highest timeline present owns the
-    /// live in-flight partial. A retired partial is never needed for recovery — the new
-    /// timeline's segment for the same window carries the pre-switch prefix, and
-    /// `upload_tail` restricts its walk to the gate timeline anyway.
+    /// Remove `.partial` files left behind on old timelines, returning how many deleted
     pub(crate) async fn prune_stale_partials(&self) -> Result<usize> {
         let retained = self.list_retained().await?;
         let Some(live_timeline) = retained.iter().map(|s| s.name.timeline).max() else {

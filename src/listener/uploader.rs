@@ -294,16 +294,7 @@ fn archive_object_body(
 /// The timeline of the retained segment whose LSN range contains `lsn` (the
 /// in-flight gate segment). `None` when no retained segment covers it. (An LSN
 /// carries no timeline of its own, so it's resolved via the covering segment.)
-/// Resolve the timeline of the segment covering `lsn`, preferring the HIGHEST timeline
-/// when several match.
-///
-/// LSN windows repeat across timelines: at a switch at LSN X in segment S, the retired
-/// timeline's abandoned `<oldTL><S>.partial` and the live `<newTL><S>` describe the
-/// *identical* 16 MiB window. A `find_map` over `list_retained()` therefore returned
-/// whichever `read_dir` happened to yield first — possibly the dead timeline, whose
-/// segments `upload_tail` would then ship as the recovery tail, handing the candidate WAL
-/// from a diverged history. The live timeline is always the numerically highest, so pick
-/// that.
+/// Resolve the timeline of the segment covering `lsn`, preferring the latest timeline.
 fn timeline_from_lsn(segs: &[RetainedSeg], lsn: u64, seg_size: u64) -> Option<u32> {
     segs.iter()
         .filter(|s| {

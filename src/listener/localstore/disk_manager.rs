@@ -145,11 +145,7 @@ impl DiskManager {
         frontier: u64,
         current_ceiling: u64,
     ) -> Result<u64> {
-        // 0. Collect `.partial` files abandoned by past timeline switches. Nothing else
-        //    reclaims them (the pruner below walks complete segments only), and they are
-        //    excluded from the retention accounting, so without this the budget does not
-        //    bound disk use — they grow ~16 MiB per failover on a node-local disk shared
-        //    with every other listener on the node.
+        // 1. Prune `.partial` files abandoned by past timeline switches.
         match self.disk.prune_stale_partials().await {
             Ok(0) => {}
             Ok(n) => tracing::info!(
@@ -160,10 +156,10 @@ impl DiskManager {
             Err(e) => tracing::warn!(target = "sync_replica", "stale-partial prune: {e:#}"),
         }
 
-        // 1. Prune what the primary (or a prior fallback) already made durable.
+        // 2. Prune what the primary (or a prior fallback) already made durable.
         let remaining = self.prune_durable(last_archived).await?;
 
-        // 2. Fallback archival: if the un-archived backlog is too large or too old, the
+        // 3. Fallback archival: if the un-archived backlog is too large or too old, the
         //    primary's archiver has stalled — upload it ourselves.
         let remaining = if self.archiver_fallback_needed(&remaining).await? {
             match self
