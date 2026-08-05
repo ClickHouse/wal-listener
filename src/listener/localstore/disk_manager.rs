@@ -152,7 +152,7 @@ impl DiskManager {
                 target = "sync_replica",
                 "disk manager pruned {n} stale partial(s) from retired timeline(s)"
             ),
-            // Never let janitorial work block reclaiming real space below.
+            // Do not block other work on this failure
             Err(e) => tracing::warn!(target = "sync_replica", "stale-partial prune: {e:#}"),
         }
 
