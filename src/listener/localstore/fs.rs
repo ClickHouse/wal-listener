@@ -80,7 +80,55 @@ impl DiskFs {
                 name,
             });
         }
+        // Deterministic order (matching `list_complete`'s contract): `read_dir` yields in
+        // filesystem order, which made callers order-dependent — see `timeline_from_lsn`,
+        // where an arbitrary first match could pick a retired timeline.
+        out.sort_by_key(|s| (s.name.timeline, s.name.start_lsn(self.seg_size)));
         Ok(out)
+    }
+
+    /// Remove `.partial` files left behind on RETIRED timelines, returning how many were
+    /// deleted.
+    ///
+    /// Every timeline switch abandons the in-flight partial: the writer finalizes it,
+    /// retains it, then starts a fresh one on the new timeline. Nothing ever collects the
+    /// old file — `prune_durable` walks `list_complete()`, which rejects `.partial` — so
+    /// they accumulate at ~16 MiB per failover, forever, on a node-local disk shared by
+    /// every listener on the node. They are also invisible to the retention budget, which
+    /// is derived from the same complete-only listing, so the budget does not actually
+    /// bound disk use.
+    ///
+    /// Only STRICTLY older timelines are touched: the highest timeline present owns the
+    /// live in-flight partial. A retired partial is never needed for recovery — the new
+    /// timeline's segment for the same window carries the pre-switch prefix, and
+    /// `upload_tail` restricts its walk to the gate timeline anyway.
+    pub(crate) async fn prune_stale_partials(&self) -> Result<usize> {
+        let retained = self.list_retained().await?;
+        let Some(live_timeline) = retained.iter().map(|s| s.name.timeline).max() else {
+            return Ok(0);
+        };
+        let mut removed = 0usize;
+        for seg in retained {
+            if seg.name.timeline >= live_timeline {
+                continue;
+            }
+            let is_partial = seg
+                .path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("partial"));
+            if !is_partial {
+                continue; // completed segments on old timelines are legitimate archive material
+            }
+            match fs::remove_file(&seg.path).await {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("remove stale partial {}", seg.path.display()));
+                }
+            }
+        }
+        Ok(removed)
     }
 
     /// Complete retained segment files, sorted ascending.
