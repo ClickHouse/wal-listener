@@ -147,8 +147,7 @@ impl SyncSegmentWriter {
         };
         cur.file.sync_data()?;
         let durable = cur.name.start_lsn(self.seg_size) + cur.bytes_written;
-        let raised = frontier.load(Ordering::Relaxed).max(durable);
-        frontier.store(raised, Ordering::Release);
+        let raised = frontier.fetch_max(durable, Ordering::Release).max(durable);
         Ok(raised)
     }
 
@@ -172,8 +171,7 @@ impl SyncSegmentWriter {
             return Ok(Some(start));
         }
         let durable = start + bytes_written;
-        let raised = frontier.load(Ordering::Relaxed).max(durable);
-        frontier.store(raised, Ordering::Release);
+        let raised = frontier.fetch_max(durable, Ordering::Release).max(durable);
         tracing::info!(
             target = "wal_receive",
             "retaining partial segment {} ({} bytes of {}), durable frontier {}",

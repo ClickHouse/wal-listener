@@ -80,6 +80,7 @@ impl DiskFs {
                 name,
             });
         }
+        out.sort_by_key(|s| (s.name.timeline, s.name.start_lsn(self.seg_size)));
         Ok(out)
     }
 

@@ -294,11 +294,15 @@ fn archive_object_body(
 /// The timeline of the retained segment whose LSN range contains `lsn` (the
 /// in-flight gate segment). `None` when no retained segment covers it. (An LSN
 /// carries no timeline of its own, so it's resolved via the covering segment.)
+/// Resolve the timeline of the segment covering `lsn`, preferring the latest timeline.
 fn timeline_from_lsn(segs: &[RetainedSeg], lsn: u64, seg_size: u64) -> Option<u32> {
-    segs.iter().find_map(|s| {
-        let start = s.name.start_lsn(seg_size);
-        (lsn >= start && lsn < start + seg_size).then_some(s.name.timeline)
-    })
+    segs.iter()
+        .filter(|s| {
+            let start = s.name.start_lsn(seg_size);
+            lsn >= start && lsn < start + seg_size
+        })
+        .map(|s| s.name.timeline)
+        .max()
 }
 
 #[cfg(test)]
@@ -399,6 +403,39 @@ mod tests {
         assert_eq!(timeline_from_lsn(&segs, lsn_in(4, 10), SEG), Some(1));
         // beyond all retained → None
         assert_eq!(timeline_from_lsn(&segs, lsn_in(99, 0), SEG), None);
+    }
+
+    /// Build a RetainedSeg on an explicit timeline, so overlapping windows can be modelled.
+    fn seg_tl(tl: u32, g: u64, partial: bool) -> RetainedSeg {
+        let log_id = (g * SEG) >> 32;
+        let seg_no = ((g * SEG) & 0xFFFF_FFFF) / SEG;
+        let name = SegmentName::parse(&format!("{tl:08X}{log_id:08X}{seg_no:08X}")).unwrap();
+        let suffix = if partial { ".partial" } else { "" };
+        RetainedSeg {
+            path: PathBuf::from(format!("/x/{}{}", name.format(), suffix)),
+            name,
+        }
+    }
+
+    /// A timeline switch leaves the retired timeline's abandoned partial describing the
+    /// SAME LSN window as the live timeline's segment. Resolution must pick the live
+    /// (highest) timeline regardless of iteration order, or `upload_tail` ships WAL from a
+    /// diverged history as the recovery tail.
+    #[test]
+    fn timeline_from_lsn_prefers_the_live_timeline_on_overlapping_windows() {
+        let gate = lsn_in(7, 128);
+
+        // retired partial first in iteration order
+        let segs = [seg_tl(3, 7, true), seg_tl(4, 7, false)];
+        assert_eq!(timeline_from_lsn(&segs, gate, SEG), Some(4));
+
+        // and with the order reversed — the result must not depend on readdir order
+        let segs = [seg_tl(4, 7, false), seg_tl(3, 7, true)];
+        assert_eq!(timeline_from_lsn(&segs, gate, SEG), Some(4));
+
+        // three-deep history resolves to the newest
+        let segs = [seg_tl(2, 7, true), seg_tl(5, 7, false), seg_tl(3, 7, true)];
+        assert_eq!(timeline_from_lsn(&segs, gate, SEG), Some(5));
     }
 
     #[tokio::test]
