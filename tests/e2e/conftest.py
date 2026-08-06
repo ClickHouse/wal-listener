@@ -138,12 +138,8 @@ class Stack:
         while time.time() < deadline:
             try:
                 with _connect(self.primary) as c:
-                    rows = c.execute(
-                        "SELECT application_name FROM pg_stat_replication "
-                        "WHERE state = 'streaming'"
-                    ).fetchall()
-                if want <= {r[0] for r in rows}:
-                    return True
+                    if want <= _streaming_replicas(c):
+                        return True
             except Exception:  # noqa: BLE001 — primary transiently unreachable
                 pass
             time.sleep(2)
@@ -175,12 +171,13 @@ def stack(images):
     """Bring the compose stack up once per test module (file) and tear it down (with
     volumes) when that file's tests finish. Module scope means a destructive scenario
     (e.g. failover promotes the standby) can't leak into another file — each file that
-    needs the stack gets a fresh one. Readiness = both ackers `streaming`."""
+    needs the stack gets a fresh one. Readiness = the standby is up as a replica and
+    both ackers are `streaming` (see `_wait_for_ready`)."""
     compose = ["docker", "compose", "-f", str(E2E_DIR / "compose.yaml")]
     try:
         _run([*compose, "up", "-d"])
         s = Stack(compose)
-        _wait_for_quorum(s.primary)
+        _wait_for_ready(s)
         yield s
     finally:
         # Dump every service's logs on the way out — invaluable when startup/a scenario
@@ -198,23 +195,63 @@ def _connect(host: str, port: int = 5432) -> psycopg.Connection:
     )
 
 
-def _wait_for_quorum(primary_host: str, timeout: int = 240) -> None:
+def _streaming_replicas(conn) -> set[str]:
+    """The application_names of the replicas genuinely streaming from `conn`.
+
+    `replay_lsn IS NOT NULL` is what makes this "genuinely": a first-boot standby
+    base-backs up with `PGAPPNAME=standby pg_basebackup -X stream` (see
+    pg/standby-entrypoint.sh), and that WAL-streaming side connection shows up here as
+    application_name='standby', state='streaming', sync_state='quorum' — a perfect
+    impostor for the standby it is still restoring. It never replays, though, so it
+    reports no apply LSN; a real replica does (the receiver mirrors apply to flush)."""
+    return {
+        r[0]
+        for r in conn.execute(
+            "SELECT application_name FROM pg_stat_replication "
+            "WHERE state = 'streaming' AND replay_lsn IS NOT NULL"
+        ).fetchall()
+    }
+
+
+def _wait_for_ready(stack: Stack, timeout: int = 240) -> None:
+    """Gate the tests on a stack that is actually usable, standby first.
+
+    Order matters: until the standby's own server is up, the primary's
+    pg_stat_replication cannot be trusted to describe it (see `_streaming_replicas`),
+    and tests that connect to the standby — test_failover — get ECONNREFUSED."""
     deadline = time.time() + timeout
+    _wait_for_standby(stack.standby, deadline)
+    _wait_for_quorum(stack.primary, deadline)
+
+
+def _wait_for_standby(standby_host: str, deadline: float) -> None:
+    """Wait for the standby's own server: base backup done, up, and in recovery."""
+    last = None
+    while time.time() < deadline:
+        try:
+            with _connect(standby_host) as c:
+                if c.execute("SELECT pg_is_in_recovery()").fetchone()[0]:
+                    return
+                last = "up but not in recovery"
+        except Exception as e:  # noqa: BLE001 — still base-backing up from the primary
+            last = repr(e)
+        time.sleep(2)
+    raise TimeoutError(f"standby did not come up as a replica (last: {last})")
+
+
+def _wait_for_quorum(primary_host: str, deadline: float) -> None:
     last = None
     while time.time() < deadline:
         try:
             with _connect(primary_host) as c:
-                rows = c.execute(
-                    "SELECT application_name, state FROM pg_stat_replication"
-                ).fetchall()
-            streaming = {r[0] for r in rows if r[1] == "streaming"}
+                streaming = _streaming_replicas(c)
             if {"standby", "receiver"} <= streaming:
                 return
             last = f"streaming={streaming or '{}'}"
         except Exception as e:  # noqa: BLE001 — primary/receiver still coming up
             last = repr(e)
         time.sleep(2)
-    raise TimeoutError(f"stack did not reach ANY-1 quorum in {timeout}s (last: {last})")
+    raise TimeoutError(f"stack did not reach ANY-1 quorum (last: {last})")
 
 
 @pytest.fixture
