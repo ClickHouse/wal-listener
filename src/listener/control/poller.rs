@@ -25,6 +25,9 @@ const DISK_MANAGER_INTERVAL: Duration = Duration::from_secs(30);
 /// back-archive a stalled backlog, and apply back-pressure. The caller hands over one
 /// already-connected [`ControlConn`], reused across ticks and rebuilt via `cfg` on
 /// error. Runs until the spawned task is aborted.
+///
+/// A sweep also fires off-cadence, gate-less, and ahead of any primary IO when a dr-tail
+/// push arms `archive_backlog_requested` — see [`archive_sweep_now`].
 pub(crate) async fn run(
     shared_state: Arc<SharedState>,
     cfg: PgConfig,
@@ -42,20 +45,36 @@ pub(crate) async fn run(
     // count so a skipped tick (MissedTickBehavior::Skip, under overrun) can't stretch
     // the disk manager cadence. `ZERO` ⇒ the first sweep runs on the first tick.
     let mut next_disk_manager = Duration::ZERO;
+    // Whether the previous tick saw the archive request armed, so the sweep below fires
+    // on the false→true EDGE. The flag stays set until the backlog drains, so a level
+    // check would spawn a sweep every POLL_INTERVAL.
+    let mut was_requested = false;
     loop {
         tick.tick().await;
         let elapsed = started.elapsed();
         let now_ms = elapsed.as_millis() as u64;
+        let mut sweep_due = elapsed >= next_disk_manager;
 
-        // Claim the slow cadence BEFORE any fallible primary IO, so the sweep survives
-        // the paths that `continue` past it. Retention has to keep running while the
-        // primary is unreachable: that is exactly when a dr-tail push arms
-        // `archive_backlog_requested` and the backlog needs promoting into the main
-        // archive. A dead primary must not starve it.
-        let sweep_due = elapsed >= next_disk_manager;
-        if sweep_due {
+        // A dr-tail push has armed the archive request: the primary is gone and will never
+        // archive the backlog it left us, so sweep NOW instead of waiting out the cadence,
+        // then again on the cadence while the request stays armed.
+        //
+        // This must run BEFORE the primary IO below, which `continue`s past the scheduled
+        // sweep on every failure path — and a dr-tail push lands exactly when the primary
+        // is unreachable, so the scheduled sweep alone would never see the request.
+        //
+        // Gate-less: no connection has been made yet this tick, and a gate polled from a
+        // failing-over primary is stale anyway. `sweep(None)` prunes only what `<seg>.done`
+        // proves durable, which is the conservative direction.
+        let requested = shared_state
+            .archive_backlog_requested
+            .load(Ordering::Acquire);
+        if archive_sweep_now(requested, was_requested, sweep_due) {
             next_disk_manager = elapsed + DISK_MANAGER_INTERVAL;
+            sweep_due = false; // this tick's sweep just fired; don't repeat it below
+            disk_manager.sweep(None);
         }
+        was_requested = requested;
 
         // Reconnect if the previous tick dropped a broken connection. On failure we
         // stay sole-acker and `continue`, leaving `conn` None — so the next tick
@@ -68,9 +87,6 @@ pub(crate) async fn run(
                     // Can't see the peer ⇒ assume it's gone and ack every frame
                     // ourselves (the safe side). Same response as a query failure below.
                     fail_safe(&shared_state);
-                    if sweep_due {
-                        disk_manager.sweep(None);
-                    }
                     continue;
                 }
             }
@@ -86,9 +102,6 @@ pub(crate) async fn run(
                 tracing::warn!(target = "sync_replica", "poller query failed: {e:#}");
                 conn = None; // drop the (possibly broken) connection, reconnect next tick
                 fail_safe(&shared_state);
-                if sweep_due {
-                    disk_manager.sweep(None);
-                }
                 continue;
             }
         };
@@ -104,20 +117,18 @@ pub(crate) async fn run(
 
         // Slow cadence: read the archived-WAL gate once and hand it to the disk-manager
         // sweep, which prunes what's durable, fallback-archives the backlog if the
-        // archiver has stalled or a dr-tail push asked for it, and applies back-pressure
-        // — all detached. Reading the gate is the only bit on the poll's critical path.
-        // Non-fatal (sole-acker is the more critical signal): on failure sweep gate-less,
-        // which prunes only what `<seg>.done` proves durable — conservative, and it keeps
-        // archival and back-pressure alive.
+        // archiver has stalled, and applies back-pressure — all detached. Reading the
+        // gate is the only bit on the poll's critical path. Non-fatal (sole-acker is the
+        // more critical signal).
         if sweep_due {
+            next_disk_manager = elapsed + DISK_MANAGER_INTERVAL;
             match conn.as_ref().unwrap().last_archived_wal().await {
                 Ok(last_archived) => disk_manager.sweep(last_archived),
                 Err(e) => {
                     tracing::warn!(
                         target = "sync_replica",
                         "disk manager: read last_archived: {e:#}"
-                    );
-                    disk_manager.sweep(None);
+                    )
                 }
             }
         }
@@ -127,6 +138,15 @@ pub(crate) async fn run(
 /// On any poll error, assume sole acker — the safe side (per-frame fsync).
 fn fail_safe(shared_state: &SharedState) {
     shared_state.sole_acker.store(true, Ordering::Relaxed);
+}
+
+/// Whether an armed archive request should fire a sweep on this tick: on the false→true
+/// EDGE, so a dr-tail push is acted on within one `POLL_INTERVAL` instead of waiting out
+/// the cadence — and thereafter only when `sweep_due`. The request stays armed until its
+/// backlog drains, so a level check would spawn a sweep every tick and race concurrent
+/// detached sweeps over the same segments.
+fn archive_sweep_now(requested: bool, was_requested: bool, sweep_due: bool) -> bool {
+    requested && (!was_requested || sweep_due)
 }
 
 /// Tracks whether a peer sync standby is making progress, deciding whether this
@@ -214,6 +234,23 @@ impl PeerStateTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dr-tail request fires one prompt sweep, then waits for the cadence. Level-
+    /// triggering here would spawn a detached sweep every 500ms tick for as long as the
+    /// backlog takes to drain, with concurrent sweeps racing over the same segments.
+    #[test]
+    fn archive_request_fires_on_the_edge_then_only_on_cadence() {
+        // Armed this tick, not the last ⇒ fire, even though the cadence isn't due.
+        assert!(archive_sweep_now(true, false, false));
+        // Still armed (backlog not drained) and not due ⇒ do NOT re-fire.
+        assert!(!archive_sweep_now(true, true, false));
+        // Still armed and now due ⇒ retry.
+        assert!(archive_sweep_now(true, true, true));
+        // Never armed ⇒ this path stays out of the way; the scheduled sweep handles it.
+        assert!(!archive_sweep_now(false, false, true));
+        // Just cleared (backlog drained) ⇒ nothing more from this path.
+        assert!(!archive_sweep_now(false, true, true));
+    }
 
     #[test]
     fn present_peer_advancing_is_not_sole() {
