@@ -6,8 +6,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
-
 use super::conn::ControlConn;
 use crate::listener::SharedState;
 use crate::listener::localstore::DiskManager;
@@ -78,9 +76,8 @@ pub(crate) async fn run(
             )
             .await
             {
-                Ok(c) => conn = Some(c),
-                Err(e) => {
-                    tracing::warn!(target = "sync_replica", "poller connect failed: {e:#}");
+                Some(c) => conn = Some(c),
+                None => {
                     // Can't see the peer ⇒ assume it's gone and ack every frame
                     // ourselves (the safe side). Same response as a query failure below.
                     fail_safe(&shared_state);
@@ -94,15 +91,14 @@ pub(crate) async fn run(
         // at its last use (the query below), so that arm is free to reassign `conn`.
         let c = conn.as_ref().unwrap();
         let peer = match bounded(
-            "peer_flush_lsn",
+            "poller query",
             CONTROL_QUERY_TIMEOUT,
             c.peer_flush_lsn(&cfg.application_name),
         )
         .await
         {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(target = "sync_replica", "poller query failed: {e:#}");
+            Some(p) => p,
+            None => {
                 conn = None; // drop the (possibly broken) connection, reconnect next tick
                 fail_safe(&shared_state);
                 continue;
@@ -123,20 +119,14 @@ pub(crate) async fn run(
         // archiver has stalled, and applies back-pressure.
         if elapsed >= next_disk_manager {
             next_disk_manager = elapsed + DISK_MANAGER_INTERVAL;
-            match bounded(
-                "last_archived_wal",
+            if let Some(last_archived) = bounded(
+                "disk manager: read last_archived",
                 CONTROL_QUERY_TIMEOUT,
                 conn.as_ref().unwrap().last_archived_wal(),
             )
             .await
             {
-                Ok(last_archived) => disk_manager.sweep(last_archived, false),
-                Err(e) => {
-                    tracing::warn!(
-                        target = "sync_replica",
-                        "disk manager: read last_archived: {e:#}"
-                    )
-                }
+                disk_manager.sweep(last_archived, false);
             }
         }
     }
@@ -147,7 +137,8 @@ fn fail_safe(shared_state: &SharedState) {
     shared_state.sole_acker.store(true, Ordering::Relaxed);
 }
 
-/// Bound a control-plane await, reporting a timeout as an ordinary error.
+/// Bound a control-plane await. Logs and reports `None` on either failure or timeout —
+/// every caller's only response to an error is to log it and fall back.
 ///
 /// Load-bearing: an unreachable primary refuses the connection and fails fast, but a
 /// FROZEN one (SIGSTOP, a blackholed network path) keeps its TCP connection open and simply
@@ -155,14 +146,21 @@ fn fail_safe(shared_state: &SharedState) {
 /// decision and, worse, the archive-request dispatch at the top of each tick, so a DR-tail
 /// push would never be serviced. Server-side `statement_timeout` cannot cover this: a
 /// frozen server does not run the timer either.
-async fn bounded<T>(
+async fn bounded<T, E: std::fmt::Display>(
     what: &str,
     limit: Duration,
-    fut: impl Future<Output = Result<T>>,
-) -> Result<T> {
+    fut: impl Future<Output = Result<T, E>>,
+) -> Option<T> {
     match tokio::time::timeout(limit, fut).await {
-        Ok(r) => r,
-        Err(_) => Err(anyhow!("{what} timed out after {limit:?}")),
+        Ok(Ok(v)) => Some(v),
+        Ok(Err(e)) => {
+            tracing::warn!(target = "sync_replica", "{what} failed: {e:#}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(target = "sync_replica", "{what} timed out after {limit:?}");
+            None
+        }
     }
 }
 
