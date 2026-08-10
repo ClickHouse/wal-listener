@@ -1,9 +1,12 @@
 //! The primary-poller control loop — the sole-acker decision + the disk-manager
 //! sweep trigger.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
 
 use super::conn::ControlConn;
 use crate::listener::SharedState;
@@ -18,6 +21,12 @@ const PEER_STALENESS_MS: u64 = 1500;
 const PEER_CREDIT_POLLS: u32 = 3;
 /// How often to run the disk-manager sweep (retention prune + back-pressure).
 const DISK_MANAGER_INTERVAL: Duration = Duration::from_secs(30);
+/// Cap on a control query. The queries are trivial reads of `pg_stat_*`, so this is orders
+/// of magnitude above a healthy response while staying the same order as
+/// [`PEER_STALENESS_MS`] — the loop's own sensitivity to a stalled peer.
+const CONTROL_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Cap on establishing a control connection (TCP + TLS + auth, so more generous).
+const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The primary-poller loop: one side SQL connection, one snapshot per tick. Every
 /// tick drives `sole_acker` (fast); dispatches archive_backlog_requested handling.
@@ -62,7 +71,13 @@ pub(crate) async fn run(
         // stay sole-acker and `continue`, leaving `conn` None — so the next tick
         // re-enters here and retries. "Reconnect" is just "keep looping while None".
         if conn.is_none() {
-            match ControlConn::connect(&cfg).await {
+            match bounded(
+                "poller connect",
+                CONTROL_CONNECT_TIMEOUT,
+                ControlConn::connect(&cfg),
+            )
+            .await
+            {
                 Ok(c) => conn = Some(c),
                 Err(e) => {
                     tracing::warn!(target = "sync_replica", "poller connect failed: {e:#}");
@@ -78,7 +93,13 @@ pub(crate) async fn run(
         // `conn = None` reassignment in the error arm. NLL ends this binding's borrow
         // at its last use (the query below), so that arm is free to reassign `conn`.
         let c = conn.as_ref().unwrap();
-        let peer = match c.peer_flush_lsn(&cfg.application_name).await {
+        let peer = match bounded(
+            "peer_flush_lsn",
+            CONTROL_QUERY_TIMEOUT,
+            c.peer_flush_lsn(&cfg.application_name),
+        )
+        .await
+        {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(target = "sync_replica", "poller query failed: {e:#}");
@@ -102,7 +123,13 @@ pub(crate) async fn run(
         // archiver has stalled, and applies back-pressure.
         if elapsed >= next_disk_manager {
             next_disk_manager = elapsed + DISK_MANAGER_INTERVAL;
-            match conn.as_ref().unwrap().last_archived_wal().await {
+            match bounded(
+                "last_archived_wal",
+                CONTROL_QUERY_TIMEOUT,
+                conn.as_ref().unwrap().last_archived_wal(),
+            )
+            .await
+            {
                 Ok(last_archived) => disk_manager.sweep(last_archived, false),
                 Err(e) => {
                     tracing::warn!(
@@ -118,6 +145,25 @@ pub(crate) async fn run(
 /// On any poll error, assume sole acker — the safe side (per-frame fsync).
 fn fail_safe(shared_state: &SharedState) {
     shared_state.sole_acker.store(true, Ordering::Relaxed);
+}
+
+/// Bound a control-plane await, reporting a timeout as an ordinary error.
+///
+/// Load-bearing: an unreachable primary refuses the connection and fails fast, but a
+/// FROZEN one (SIGSTOP, a blackholed network path) keeps its TCP connection open and simply
+/// never answers. Un-bounded, that wedges this whole loop — starving the sole-acker
+/// decision and, worse, the archive-request dispatch at the top of each tick, so a DR-tail
+/// push would never be serviced. Server-side `statement_timeout` cannot cover this: a
+/// frozen server does not run the timer either.
+async fn bounded<T>(
+    what: &str,
+    limit: Duration,
+    fut: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(limit, fut).await {
+        Ok(r) => r,
+        Err(_) => Err(anyhow!("{what} timed out after {limit:?}")),
+    }
 }
 
 /// Tracks whether a peer sync standby is making progress, deciding whether this
