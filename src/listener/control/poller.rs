@@ -46,29 +46,20 @@ pub(crate) async fn run(
     // count so a skipped tick (MissedTickBehavior::Skip, under overrun) can't stretch
     // the disk manager cadence. `ZERO` ⇒ the first sweep runs on the first tick.
     let mut next_disk_manager = Duration::ZERO;
-    // Whether the previous tick saw the archive request armed, so the sweep below fires
-    // on the false→true EDGE. The flag stays set until the backlog drains, so a level
-    // check would spawn a sweep every POLL_INTERVAL.
-    let mut was_requested = false;
     loop {
         tick.tick().await;
         let elapsed = started.elapsed();
         let now_ms = elapsed.as_millis() as u64;
-        let mut sweep_due = elapsed >= next_disk_manager;
 
-        // Honor requested archive with priority. Edge-triggered (`!was_requested`): the
-        // request stays armed until its backlog drains, so a level check would spawn a
-        // detached sweep every tick, racing sweeps over the same segments. Fire once
-        // promptly on the arming edge, then retry only on the cadence.
+        // Honor requested archive with priority.
         let archive_requested = shared_state
             .archive_backlog_requested
             .load(Ordering::Acquire);
-        if archive_requested && (!was_requested || sweep_due) {
+        if archive_requested {
+            // Skip scheduled iteration in the same loop tick
             next_disk_manager = elapsed + DISK_MANAGER_INTERVAL;
-            sweep_due = false; // this tick's sweep just fired; don't repeat it below
             disk_manager.sweep(None);
         }
-        was_requested = archive_requested;
 
         // Reconnect if the previous tick dropped a broken connection. On failure we
         // stay sole-acker and `continue`, leaving `conn` None — so the next tick
@@ -111,10 +102,8 @@ pub(crate) async fn run(
 
         // Slow cadence: read the archived-WAL gate once and hand it to the disk-manager
         // sweep, which prunes what's durable, fallback-archives the backlog if the
-        // archiver has stalled, and applies back-pressure — all detached. Reading the
-        // gate is the only bit on the poll's critical path. Non-fatal (sole-acker is the
-        // more critical signal).
-        if sweep_due {
+        // archiver has stalled, and applies back-pressure.
+        if elapsed >= next_disk_manager {
             next_disk_manager = elapsed + DISK_MANAGER_INTERVAL;
             match conn.as_ref().unwrap().last_archived_wal().await {
                 Ok(last_archived) => disk_manager.sweep(last_archived),

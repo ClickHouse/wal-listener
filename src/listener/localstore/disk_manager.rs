@@ -5,8 +5,7 @@
 //! 1. **prune** retained `<seg>` files already durable in S3 — the primary archived
 //!    them (`<= gate`) or we self-archived them (`<seg>.done` marker);
 //! 2. **fallback-archive** the un-archived backlog IF the control plane has pushed a
-//!    DR-tail (`shared_state.archive_backlog_requested` — the primary is gone, so
-//!    nothing else will ever archive that backlog) OR the primary's archiver has
+//!    DR-tail (`shared_state.archive_backlog_requested` OR the primary's archiver has
 //!    stalled — detected here from the backlog's size (a share of the retention
 //!    budget) or the age of its oldest segment — by driving the [`Uploader`] inline;
 //! 3. **prune** again what step 2 just made durable;
@@ -71,8 +70,7 @@ pub(crate) struct DiskManager {
     /// to prune above the primary's gate) is read from their on-disk `<seg>.done`
     /// markers via `DiskFs`, so it survives restart.
     disk: DiskFs,
-    /// The S3 upload handle; fallback archival drives its `archive_completed_segments`
-    /// lane inline
+    /// The S3 upload handle; fallback archival drives its `archive_gap` lane inline
     /// during the sweep when the primary's archiver looks stalled.
     uploader: Arc<Uploader>,
     /// Retained-segment thresholds, sized from the configured max-retained-bytes budget
@@ -113,10 +111,20 @@ impl DiskManager {
         // Snapshot the volatile inputs at dispatch time; the work then runs detached.
         let frontier = self.shared_state.fsyncd_lsn.load(Ordering::Acquire);
         let current_ceiling = self.shared_state.ack_ceiling.load(Ordering::Acquire);
+        // CONSUME the DR-tail archive request here — synchronously, on the poller's task,
+        // before the work is detached. The poller checks the flag every tick (500ms), a
+        // sweep's upload phase can run far longer than that, and nothing serializes sweeps:
+        // leaving the flag set would spawn a fresh overlapping sweep every tick, re-PUTting
+        // the same segments and letting racing `ack_ceiling` writes flap back-pressure
+        // mid-promote. `sweep_inner` re-arms it if the backlog doesn't fully drain.
+        let requested = self
+            .shared_state
+            .archive_backlog_requested
+            .swap(false, Ordering::AcqRel);
         let this = Arc::clone(self);
         tokio::spawn(async move {
             match this
-                .sweep_inner(last_archived, frontier, current_ceiling)
+                .sweep_inner(last_archived, frontier, current_ceiling, requested)
                 .await
             {
                 Ok(ceiling) => {
@@ -142,24 +150,18 @@ impl DiskManager {
     /// archive the stalled backlog → prune again → hard-cap → back-pressure. Returns the
     /// ACK ceiling (`frontier` to freeze the ACK, else `u64::MAX`). All fs work goes
     /// through [`DiskFs`]; each removal drops the segment's `<seg>.done` marker.
-    ///
-    /// Step 2 also serves `shared_state.archive_backlog_requested` — the DR-tail signal
-    /// that the primary is gone and will never archive what it left us.
     async fn sweep_inner(
         &self,
         last_archived: Option<SegmentName>,
         frontier: u64,
         current_ceiling: u64,
+        requested: bool,
     ) -> Result<u64> {
         // 1. Prune what the primary (or a prior fallback) already made durable.
         let remaining = self.prune_durable(last_archived).await?;
 
-        // 2. Fallback archival: either the CP's DR-tail push told us the primary will
-        //    never archive this backlog, or the archiver looks stalled on its own.
-        let requested = self
-            .shared_state
-            .archive_backlog_requested
-            .load(Ordering::Acquire);
+        // 2. Fallback archival: either a DR-tail push `requested` it (consumed by `sweep`),
+        // or the archiver looks stalled on its own.
         let remaining = if requested || self.archiver_fallback_needed(&remaining).await? {
             match self
                 .uploader
@@ -189,18 +191,26 @@ impl DiskManager {
             remaining
         };
 
-        // Retire the DR-tail request only once the backlog is provably drained: anything
-        // still retained here is un-archived (prune just released everything durable), so
-        // the request outlives a partial batch, an upload error, and a restart-less retry
-        // and is picked up by the next sweep.
-        if requested && remaining.is_empty() {
-            self.shared_state
-                .archive_backlog_requested
-                .store(false, Ordering::Release);
-            tracing::info!(
-                target = "sync_replica",
-                "DR-tail archive request satisfied: backlog fully promoted to the shared archive"
-            );
+        // The request was consumed at dispatch; RE-ARM it unless the backlog is provably
+        // drained. Anything still retained here is un-archived (prune just released
+        // everything durable), so a partial batch or an upload error is retried by the next
+        // sweep instead of silently leaving the archive holed.
+        if requested {
+            if remaining.is_empty() {
+                tracing::info!(
+                    target = "sync_replica",
+                    "DR-tail archive request satisfied: backlog fully promoted to the shared archive"
+                );
+            } else {
+                self.shared_state
+                    .archive_backlog_requested
+                    .store(true, Ordering::Release);
+                tracing::info!(
+                    target = "sync_replica",
+                    "DR-tail archive request re-armed: {} segment(s) still un-archived",
+                    remaining.len()
+                );
+            }
         }
 
         // 4. Hard cap (last resort) + back-pressure on what truly remains.
@@ -353,7 +363,7 @@ mod tests {
         dm.disk.mark_archived(&seg(4)).await.unwrap();
 
         let ceiling = dm
-            .sweep_inner(Some(seg(2)), 0x1000, u64::MAX)
+            .sweep_inner(Some(seg(2)), 0x1000, u64::MAX, false)
             .await
             .unwrap();
 
@@ -375,7 +385,7 @@ mod tests {
         dm.disk.mark_archived(&seg(3)).await.unwrap();
         dm.disk.mark_archived(&seg(4)).await.unwrap();
 
-        dm.sweep_inner(Some(seg(1)), 0x1000, u64::MAX)
+        dm.sweep_inner(Some(seg(1)), 0x1000, u64::MAX, false)
             .await
             .unwrap();
 
@@ -437,7 +447,7 @@ mod tests {
         };
 
         let ceiling = dm
-            .sweep_inner(Some(newer_timeline_gate), 0x7000, u64::MAX)
+            .sweep_inner(Some(newer_timeline_gate), 0x7000, u64::MAX, false)
             .await
             .unwrap();
 
@@ -449,6 +459,30 @@ mod tests {
             ceiling,
             u64::MAX,
             "no back-pressure once the backlog drains"
+        );
+    }
+
+    /// `sweep` must consume the request synchronously, before detaching the work. The
+    /// poller checks the flag every 500ms tick while an upload phase can run for much
+    /// longer, and nothing serializes sweeps — a flag left set would spawn an overlapping
+    /// sweep per tick, re-PUTting the same segments and flapping `ack_ceiling` mid-promote.
+    #[tokio::test]
+    async fn sweep_consumes_the_archive_request_at_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let dm = Arc::new(manager_with(dir.path(), &[1, 2], 1600));
+        dm.shared_state
+            .archive_backlog_requested
+            .store(true, Ordering::Release);
+
+        dm.sweep(None);
+
+        // Cleared the instant `sweep` returns — i.e. before the next poller tick can look,
+        // and without waiting on the detached upload.
+        assert!(
+            !dm.shared_state
+                .archive_backlog_requested
+                .load(Ordering::Acquire),
+            "the request must be taken at dispatch, not at the end of the sweep"
         );
     }
 
@@ -469,10 +503,8 @@ mod tests {
             "precondition: the stall heuristic must NOT fire on its own"
         );
 
-        dm.shared_state
-            .archive_backlog_requested
-            .store(true, Ordering::Release);
-        let ceiling = dm.sweep_inner(None, 0x7000, u64::MAX).await.unwrap();
+        // `requested` — `sweep` consumed the flag at dispatch and passes it in.
+        let ceiling = dm.sweep_inner(None, 0x7000, u64::MAX, true).await.unwrap();
 
         assert!(
             dm.disk.list_complete().await.unwrap().is_empty(),
@@ -482,14 +514,14 @@ mod tests {
             !dm.shared_state
                 .archive_backlog_requested
                 .load(Ordering::Acquire),
-            "request retired once the backlog is drained"
+            "drained ⇒ the consumed request is NOT re-armed"
         );
         assert_eq!(ceiling, u64::MAX);
     }
 
     /// The request must outlive a failed archive attempt, or a transient S3 error would
     /// silently reopen the hole. `PutIfAbsentFails` fails every create-if-absent, so the
-    /// backlog survives and the flag stays armed for the next sweep.
+    /// backlog survives and the consumed request is RE-ARMED for the next sweep.
     #[tokio::test]
     async fn a_dr_tail_request_survives_a_failed_archive_attempt() {
         let dir = tempfile::tempdir().unwrap();
@@ -510,11 +542,14 @@ mod tests {
             )),
             1600,
         );
-        dm.shared_state
-            .archive_backlog_requested
-            .store(true, Ordering::Release);
+        // Consumed at dispatch, so it starts CLEAR — only the re-arm can set it.
+        assert!(
+            !dm.shared_state
+                .archive_backlog_requested
+                .load(Ordering::Acquire)
+        );
 
-        dm.sweep_inner(None, 0x7000, u64::MAX).await.unwrap();
+        dm.sweep_inner(None, 0x7000, u64::MAX, true).await.unwrap();
 
         assert_eq!(
             dm.disk.list_complete().await.unwrap(),
@@ -525,7 +560,7 @@ mod tests {
             dm.shared_state
                 .archive_backlog_requested
                 .load(Ordering::Acquire),
-            "the request must stay armed so a later sweep retries"
+            "not drained ⇒ the request is re-armed so a later sweep retries"
         );
     }
 
@@ -538,7 +573,7 @@ mod tests {
         // Primary archived nothing (gate None) and the backlog (5) is at/over the share
         // (2) ⇒ archiver looks stalled ⇒ fallback fires: upload all 5 to the shared
         // archive, mark them, then prune them locally — all in this one sweep.
-        let ceiling = dm.sweep_inner(None, 0x7000, u64::MAX).await.unwrap();
+        let ceiling = dm.sweep_inner(None, 0x7000, u64::MAX, false).await.unwrap();
 
         // Local disk fully drained by the fallback → prune cycle …
         assert!(dm.disk.list_complete().await.unwrap().is_empty());

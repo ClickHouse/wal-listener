@@ -1,16 +1,11 @@
 //! Object-storage upload for retained WAL.
 //! Uploads in 2 modes:
 //! - **DR-tail** ([`Uploader::upload_tail`]). Uploads retained wal, including the
-//!   partial file, to the disaster-recovery tail (`dr-tail/`).
+//!   partial file, to the disaster-recovery tail (`dr-tail/`) AND requesting async
+//!   upload to the main archive for the new standby setup.
 //! - **Fallback archival** ([`Uploader::archive_completed_segments`]) — uploads complete
 //!   retained segments to the MAIN archive (`wal_005/`), create-if-absent, to keep disk
 //!   use under control when the primary's archiver stalls.
-//!
-//! `dr-tail/` alone is not enough to keep the archive whole: it is a one-shot overlay
-//! read only by the promoting candidate, so the backlog a lost primary never archived
-//! must also reach `wal_005/`. `POST /v1/upload` does the dr-tail push and then arms
-//! `shared_state.archive_backlog_requested`; the disk manager's next sweep drives the
-//! fallback lane below to close the gap, off the promote path.
 
 use std::path::Path;
 
@@ -130,10 +125,6 @@ impl Uploader {
     ///
     /// `max_segments` bounds the batch so a slow object store can't stall the disk manager's
     /// disk-reclaim work (prune + hard-cap + back-pressure) that runs after it — the
-    /// next sweep resumes the backlog where this one stopped. The disk manager is the sole
-    /// caller and decides *when* to run this: on archiver-stall detection, or when a
-    /// dr-tail push has armed `archive_backlog_requested` (see
-    /// [`crate::listener::localstore::DiskManager`]).
     pub(crate) async fn archive_completed_segments(
         &self,
         last_archived: Option<SegmentName>,
@@ -150,12 +141,6 @@ impl Uploader {
         // durable (or all of them when it has archived nothing) that we haven't archived
         // ourselves, capped at `max_segments`. `retained` is sorted ascending, so the
         // cap keeps the lowest (oldest) segments — the ones nearest the prune frontier.
-        //
-        // The gate only proves durability on its OWN timeline: `SegmentName` orders
-        // timeline-first, so a gate on the new primary's timeline compares greater than
-        // every segment retained from the old one, and without the timeline equality a
-        // post-failover backlog would be excluded from archival forever — the archive hole
-        // this lane exists to close. (Mirrors the prune predicate in `DiskManager`.)
         let candidates = retained
             .iter()
             .copied()
