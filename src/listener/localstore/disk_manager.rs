@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-use super::DiskFs;
+use super::{DiskFs, covered_by_gate};
 use crate::listener::{SharedState, Uploader};
 use walrus::pg::wal::segment::SegmentName;
 
@@ -69,7 +69,8 @@ pub(crate) struct DiskManager {
     /// to prune above the primary's gate) is read from their on-disk `<seg>.done`
     /// markers via `DiskFs`, so it survives restart.
     disk: DiskFs,
-    /// The S3 upload handle; fallback archival drives its `archive_gap` lane inline
+    /// The S3 upload handle; fallback archival drives its `archive_completed_segments`
+    /// lane inline
     /// during the sweep when the primary's archiver looks stalled.
     uploader: Arc<Uploader>,
     /// Retained-segment thresholds, sized from the configured max-retained-bytes budget
@@ -153,7 +154,7 @@ impl DiskManager {
         let remaining = if self.archiver_fallback_needed(&remaining).await? {
             match self
                 .uploader
-                .archive_completed_segments(last_archived, FALLBACK_BATCH_MAX)
+                .archive_completed_segments(last_archived, FALLBACK_BATCH_MAX, None)
                 .await
             {
                 Ok((uploaded, skipped)) => {
@@ -179,17 +180,18 @@ impl DiskManager {
         Ok(self.backpressure_ceiling(remaining.len(), frontier, current_ceiling))
     }
 
-    /// Prune the contiguous run of retained segments already durable in S3 — those at or
-    /// below the primary's archived `gate`, or self-archived (`<seg>.done`). `take_while`
-    /// stops at the first not-yet-durable segment so a `wal-fetch` chain keeps no hole;
-    /// each removal drops the segment's marker. Returns the still-retained tail.
+    /// Prune the contiguous run of retained segments already durable in S3 — those the
+    /// primary's archived `gate` covers ([`covered_by_gate`], which requires the SAME
+    /// timeline), or self-archived (`<seg>.done`). `take_while` stops at the first
+    /// not-yet-durable segment so a `wal-fetch` chain keeps no hole; each removal drops
+    /// the segment's marker. Returns the still-retained tail.
     async fn prune_durable(&self, gate: Option<SegmentName>) -> Result<Vec<SegmentName>> {
         let complete = self.disk.list_complete().await?;
         let archived = self.disk.list_archived().await?;
         let durable = complete
             .iter()
             .copied()
-            .take_while(|s| gate.is_some_and(|g| *s <= g) || archived.contains(s))
+            .take_while(|s| covered_by_gate(gate, s) || archived.contains(s))
             .count();
         if durable > 0 {
             let n = self.disk.remove_segments(&complete[..durable]).await;
@@ -350,6 +352,69 @@ mod tests {
         let markers = dm.disk.list_archived().await.unwrap();
         assert_eq!(markers.len(), 2);
         assert!(markers.contains(&seg(3)) && markers.contains(&seg(4)));
+    }
+
+    /// After a failover the gate sits on the NEW primary's timeline. SegmentName orders
+    /// timeline-first, so a bare `*s <= gate` declared the whole un-archived OLD-timeline
+    /// backlog durable and deleted it — destroying the only copy of the segments needed
+    /// to close the archive hole. Nothing here is archived, so nothing may be pruned.
+    #[tokio::test]
+    async fn prune_durable_keeps_older_timeline_segments_under_a_newer_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let dm = manager_with(dir.path(), &[1, 2, 3], 4096); // timeline 1
+        let newer_timeline_gate = SegmentName {
+            timeline: 3,
+            log_id: 0,
+            seg_no: 5,
+        };
+
+        let remaining = dm.prune_durable(Some(newer_timeline_gate)).await.unwrap();
+
+        assert_eq!(remaining.len(), 3, "a newer-timeline gate proves nothing");
+        assert_eq!(dm.disk.list_complete().await.unwrap().len(), 3);
+    }
+
+    /// The other direction: a same-timeline gate must still prune, or retention grows
+    /// without bound and back-pressure engages forever.
+    #[tokio::test]
+    async fn prune_durable_still_prunes_same_timeline_at_or_below_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let dm = manager_with(dir.path(), &[1, 2, 3], 4096);
+
+        let remaining = dm.prune_durable(Some(seg(2))).await.unwrap();
+
+        assert_eq!(remaining, vec![seg(3)], "1 and 2 are at/below the gate");
+    }
+
+    /// The self-healing path, and the guard against the retention deadlock: with the
+    /// timeline fix in place the old-timeline backlog must be ARCHIVABLE as well as
+    /// unprunable. If only the prune were fixed, this backlog would be stuck forever
+    /// (no `.done`, filtered out of archival) and back-pressure would pin commits.
+    #[tokio::test]
+    async fn sweep_after_failover_archives_the_old_timeline_backlog_then_prunes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // budget 3 → fallback_share 2; 5 un-archived timeline-1 segments trips the stall.
+        let dm = manager_with(dir.path(), &[1, 2, 3, 4, 5], 48);
+        let newer_timeline_gate = SegmentName {
+            timeline: 4,
+            log_id: 0,
+            seg_no: 9,
+        };
+
+        let ceiling = dm
+            .sweep_inner(Some(newer_timeline_gate), 0x7000, u64::MAX)
+            .await
+            .unwrap();
+
+        assert!(
+            dm.disk.list_complete().await.unwrap().is_empty(),
+            "backlog must be archived then pruned, not stranded"
+        );
+        assert_eq!(
+            ceiling,
+            u64::MAX,
+            "no back-pressure once the backlog drains"
+        );
     }
 
     #[tokio::test]

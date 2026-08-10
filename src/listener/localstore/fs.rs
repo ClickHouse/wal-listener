@@ -21,6 +21,20 @@ pub(crate) struct DiskFs {
     seg_size: u64,
 }
 
+/// Whether the primary's archiver gate PROVES `s` is durable in the shared archive:
+/// same timeline, at or below the gate.
+///
+/// The timeline equality is load-bearing. [`SegmentName`] orders timeline-first, so
+/// after a failover a gate on the NEW primary's timeline compares greater than EVERY
+/// segment retained from the old one. Comparing on order alone would therefore both
+/// delete that backlog as "durable" and exclude it from archival, when in fact nothing
+/// has archived it — which is exactly how a dr-tail failover left a permanent hole in
+/// `wal_005/`. A gate says nothing about a timeline the current primary never
+/// produced; only a `<seg>.done` marker proves those.
+pub(crate) fn covered_by_gate(gate: Option<SegmentName>, s: &SegmentName) -> bool {
+    gate.is_some_and(|g| s.timeline == g.timeline && *s <= g)
+}
+
 /// A retained WAL file paired with its parsed name — a completed bare `<seg>` or
 /// the in-flight `<seg>.partial`. `path` is the concrete file to read.
 #[derive(Clone, Debug)]

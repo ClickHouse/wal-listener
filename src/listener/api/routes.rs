@@ -123,10 +123,21 @@ async fn upload(req: Request<Incoming>, state: &ApiState) -> Response<Full<Bytes
         );
     };
 
-    match uploader.upload_tail(from_lsn, to_lsn).await {
-        Ok((n, durable)) => json(
+    // deliver_tail = the dr-tail push (RPO-critical) PLUS a best-effort promotion of the
+    // same complete segments into the MAIN archive, so a later replacement standby or
+    // PITR does not hit a hole where dr-tail was the only copy. `pushedThroughLsn` and
+    // `segments` keep their exact prior meaning — the control plane's recovery_decision
+    // reads only those; the archive_* fields are observability.
+    match uploader.deliver_tail(from_lsn, to_lsn).await {
+        Ok(d) => json(
             StatusCode::OK,
-            serde_json::json!({ "pushedThroughLsn": format_pg_lsn(durable).to_string(), "segments": n }),
+            serde_json::json!({
+                "pushedThroughLsn": format_pg_lsn(d.pushed_through).to_string(),
+                "segments": d.segments,
+                "archived": d.archived,
+                "archiveSkipped": d.archive_skipped,
+                "archiveBacklog": d.archive_backlog,
+            }),
         ),
         Err(e) => json(
             StatusCode::INTERNAL_SERVER_ERROR,

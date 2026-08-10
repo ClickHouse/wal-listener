@@ -18,5 +18,5 @@ pub(crate) mod fs;
 pub(crate) mod segment_writer;
 
 pub(crate) use disk_manager::DiskManager;
-pub(crate) use fs::{DiskFs, RetainedSeg};
+pub(crate) use fs::{DiskFs, RetainedSeg, covered_by_gate};
 pub(crate) use segment_writer::SyncSegmentWriter;
