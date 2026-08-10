@@ -19,11 +19,9 @@ const PEER_STALENESS_MS: u64 = 1500;
 const PEER_CREDIT_POLLS: u32 = 3;
 /// How often to run the disk-manager sweep (retention prune + back-pressure).
 const DISK_MANAGER_INTERVAL: Duration = Duration::from_secs(30);
-/// Cap on a control query. The queries are trivial reads of `pg_stat_*`, so this is orders
-/// of magnitude above a healthy response while staying the same order as
-/// [`PEER_STALENESS_MS`] — the loop's own sensitivity to a stalled peer.
+/// Cap on a control query time.
 const CONTROL_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-/// Cap on establishing a control connection (TCP + TLS + auth, so more generous).
+/// Cap on establishing a control connection.
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The primary-poller loop: one side SQL connection, one snapshot per tick. Every
@@ -137,15 +135,8 @@ fn fail_safe(shared_state: &SharedState) {
     shared_state.sole_acker.store(true, Ordering::Relaxed);
 }
 
-/// Bound a control-plane await. Logs and reports `None` on either failure or timeout —
-/// every caller's only response to an error is to log it and fall back.
-///
-/// Load-bearing: an unreachable primary refuses the connection and fails fast, but a
-/// FROZEN one (SIGSTOP, a blackholed network path) keeps its TCP connection open and simply
-/// never answers. Un-bounded, that wedges this whole loop — starving the sole-acker
-/// decision and, worse, the archive-request dispatch at the top of each tick, so a DR-tail
-/// push would never be serviced. Server-side `statement_timeout` cannot cover this: a
-/// frozen server does not run the timer either.
+/// Bound control loop awaits. Logs and reports `None` on either failure or timeout —
+/// required to keep single-acker check running if other checks in the loop stall
 async fn bounded<T, E: std::fmt::Display>(
     what: &str,
     limit: Duration,

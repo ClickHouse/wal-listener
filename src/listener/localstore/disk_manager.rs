@@ -188,13 +188,7 @@ impl DiskManager {
         };
 
         // If the forced requested upload didn't drain its candidates, re-request it.
-        //
-        // Keyed on the ARCHIVE outcome, not on what is still retained. Those differ: this
-        // sweep runs gate-less (the poller has no fresh gate at failover), so a segment the
-        // new primary archived itself is neither `<seg>.done` nor gate-proven and stays in
-        // `remaining`, as does anything that merely arrived while the upload was running.
-        // Under live ingest that is nearly always non-empty, which would re-arm the request
-        // forever and turn the listener into a permanent co-archiver of the live stream.
+        // Re-request archive_backlog until fully drained state reached.
         if requested {
             if drained {
                 tracing::info!(
@@ -221,12 +215,6 @@ impl DiskManager {
     /// primary's archived `gate` proves, or self-archived (`<seg>.done`). `take_while`
     /// stops at the first not-yet-durable segment so a `wal-fetch` chain keeps no hole;
     /// each removal drops the segment's marker. Returns the still-retained tail.
-    ///
-    /// The gate proves durability only on its OWN timeline. `SegmentName` orders
-    /// timeline-first, so after a failover a gate on the new primary's timeline compares
-    /// greater than EVERY segment retained from the old one — without the timeline
-    /// equality below, this would delete that whole backlog as though it were archived
-    /// when nothing had archived it. Only a `<seg>.done` proves a past timeline.
     async fn prune_durable(&self, gate: Option<SegmentName>) -> Result<Vec<SegmentName>> {
         let complete = self.disk.list_complete().await?;
         let archived = self.disk.list_archived().await?;

@@ -23,8 +23,7 @@ use super::localstore::{DiskFs, RetainedSeg};
 /// The dedicated DR-tail prefix under `WALG_S3_PREFIX`.
 const DR_TAIL_SUBDIR: &str = "dr-tail";
 
-/// Result of one fallback-archival pass. `drained` = no candidate was left behind, so a
-/// DR-tail archive request is satisfied; a filled batch or a PUT error leaves it `false`.
+/// Result of one fallback-archival pass. `drained` = no candidate was left behind.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ArchiveOutcome {
     pub uploaded: usize,
@@ -131,13 +130,7 @@ impl Uploader {
     /// `<seg>.done` marker so the disk manager can free the local copy and a restart won't
     /// re-upload it (the marker set is read back from disk).
     ///
-    /// Reports [`ArchiveOutcome`], whose `drained` is what tells a caller its backlog is
-    /// fully archived — no timeline filter applies here, so that covers every retained
-    /// timeline, not just the live one.
-    ///
     /// `max_segments` bounds the batch so a slow object store can't stall the disk manager's
-    /// disk-reclaim work (prune + hard-cap + back-pressure) that runs after it — the next
-    /// sweep resumes the backlog where this one stopped.
     pub(crate) async fn archive_completed_segments(
         &self,
         last_archived: Option<SegmentName>,
