@@ -51,14 +51,18 @@ pub(crate) async fn run(
         let elapsed = started.elapsed();
         let now_ms = elapsed.as_millis() as u64;
 
-        // Honor requested archive with priority.
+        // Honor requested archive with priority. CONSUMED with a swap, so one arming yields
+        // one sweep: an upload phase can outlast many ticks and nothing serializes sweeps,
+        // so a flag left set would spawn a fresh overlapping sweep every tick — re-PUTting
+        // the same segments and letting racing `ack_ceiling` writes flap back-pressure
+        // mid-promote. The sweep re-arms it if the backlog doesn't drain.
         let archive_requested = shared_state
             .archive_backlog_requested
-            .load(Ordering::Acquire);
+            .swap(false, Ordering::AcqRel);
         if archive_requested {
             // Skip scheduled iteration in the same loop tick
             next_disk_manager = elapsed + DISK_MANAGER_INTERVAL;
-            disk_manager.sweep(None);
+            disk_manager.sweep(None, true);
         }
 
         // Reconnect if the previous tick dropped a broken connection. On failure we
@@ -106,7 +110,7 @@ pub(crate) async fn run(
         if elapsed >= next_disk_manager {
             next_disk_manager = elapsed + DISK_MANAGER_INTERVAL;
             match conn.as_ref().unwrap().last_archived_wal().await {
-                Ok(last_archived) => disk_manager.sweep(last_archived),
+                Ok(last_archived) => disk_manager.sweep(last_archived, false),
                 Err(e) => {
                     tracing::warn!(
                         target = "sync_replica",

@@ -106,21 +106,13 @@ impl DiskManager {
         }
     }
 
-    /// One retention pass, given the primary's `last_archived` gate
-    pub(crate) fn sweep(self: &Arc<Self>, last_archived: Option<SegmentName>) {
+    /// One retention pass, given the primary's `last_archived` gate. `requested` is the
+    /// DR-tail archive request the poller consumed for this sweep: it forces the fallback
+    /// lane regardless of the stall heuristic, and is re-armed if the backlog doesn't drain.
+    pub(crate) fn sweep(self: &Arc<Self>, last_archived: Option<SegmentName>, requested: bool) {
         // Snapshot the volatile inputs at dispatch time; the work then runs detached.
         let frontier = self.shared_state.fsyncd_lsn.load(Ordering::Acquire);
         let current_ceiling = self.shared_state.ack_ceiling.load(Ordering::Acquire);
-        // CONSUME the DR-tail archive request here — synchronously, on the poller's task,
-        // before the work is detached. The poller checks the flag every tick (500ms), a
-        // sweep's upload phase can run far longer than that, and nothing serializes sweeps:
-        // leaving the flag set would spawn a fresh overlapping sweep every tick, re-PUTting
-        // the same segments and letting racing `ack_ceiling` writes flap back-pressure
-        // mid-promote. `sweep_inner` re-arms it if the backlog doesn't fully drain.
-        let requested = self
-            .shared_state
-            .archive_backlog_requested
-            .swap(false, Ordering::AcqRel);
         let this = Arc::clone(self);
         tokio::spawn(async move {
             match this
@@ -462,27 +454,25 @@ mod tests {
         );
     }
 
-    /// `sweep` must consume the request synchronously, before detaching the work. The
-    /// poller checks the flag every 500ms tick while an upload phase can run for much
-    /// longer, and nothing serializes sweeps — a flag left set would spawn an overlapping
-    /// sweep per tick, re-PUTting the same segments and flapping `ack_ceiling` mid-promote.
+    /// A sweep the poller did NOT hand a request must not touch the flag — the poller
+    /// consumed it for exactly one sweep, and a stray write here would either resurrect a
+    /// satisfied request or swallow one armed mid-sweep.
     #[tokio::test]
-    async fn sweep_consumes_the_archive_request_at_dispatch() {
+    async fn an_unrequested_sweep_leaves_the_flag_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let dm = Arc::new(manager_with(dir.path(), &[1, 2], 1600));
+        // Backlog over the share (2) so the stall heuristic drives this sweep on its own.
+        let dm = manager_with(dir.path(), &[1, 2, 3, 4, 5], 48);
         dm.shared_state
             .archive_backlog_requested
             .store(true, Ordering::Release);
 
-        dm.sweep(None);
+        dm.sweep_inner(None, 0x7000, u64::MAX, false).await.unwrap();
 
-        // Cleared the instant `sweep` returns — i.e. before the next poller tick can look,
-        // and without waiting on the detached upload.
         assert!(
-            !dm.shared_state
+            dm.shared_state
                 .archive_backlog_requested
                 .load(Ordering::Acquire),
-            "the request must be taken at dispatch, not at the end of the sweep"
+            "a request armed while an unrequested sweep runs must survive it"
         );
     }
 
