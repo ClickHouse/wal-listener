@@ -41,9 +41,6 @@ pub(crate) struct SharedState {
     pub retarget: Mutex<Option<Retarget>>,
     /// A flag set if archival to the object store is requested. Set during the
     /// dr-tail upload, i.e. as a part of PG primary failover.
-    /// WRITERS: control API (`upload`), and the disk manager sweep re-arming an
-    /// undrained backlog. READER: control loop (poller), which CONSUMES it with a swap
-    /// and hands the result to one `sweep`.
     pub archive_backlog_requested: AtomicBool,
 }
 

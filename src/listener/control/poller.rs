@@ -51,11 +51,7 @@ pub(crate) async fn run(
         let elapsed = started.elapsed();
         let now_ms = elapsed.as_millis() as u64;
 
-        // Honor requested archive with priority. CONSUMED with a swap, so one arming yields
-        // one sweep: an upload phase can outlast many ticks and nothing serializes sweeps,
-        // so a flag left set would spawn a fresh overlapping sweep every tick — re-PUTting
-        // the same segments and letting racing `ack_ceiling` writes flap back-pressure
-        // mid-promote. The sweep re-arms it if the backlog doesn't drain.
+        // Honor requested archive with priority, consume with a swap to invoke once.
         let archive_requested = shared_state
             .archive_backlog_requested
             .swap(false, Ordering::AcqRel);

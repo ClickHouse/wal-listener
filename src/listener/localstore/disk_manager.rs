@@ -106,9 +106,8 @@ impl DiskManager {
         }
     }
 
-    /// One retention pass, given the primary's `last_archived` gate. `requested` is the
-    /// DR-tail archive request the poller consumed for this sweep: it forces the fallback
-    /// lane regardless of the stall heuristic, and is re-armed if the backlog doesn't drain.
+    /// One retention pass, given the primary's `last_archived` gate and if it's handling
+    /// forced requested archival.
     pub(crate) fn sweep(self: &Arc<Self>, last_archived: Option<SegmentName>, requested: bool) {
         // Snapshot the volatile inputs at dispatch time; the work then runs detached.
         let frontier = self.shared_state.fsyncd_lsn.load(Ordering::Acquire);
@@ -183,10 +182,7 @@ impl DiskManager {
             remaining
         };
 
-        // The request was consumed at dispatch; RE-ARM it unless the backlog is provably
-        // drained. Anything still retained here is un-archived (prune just released
-        // everything durable), so a partial batch or an upload error is retried by the next
-        // sweep instead of silently leaving the archive holed.
+        // If the forced requested upload didn't drain the files list, re-request it.
         if requested {
             if remaining.is_empty() {
                 tracing::info!(
