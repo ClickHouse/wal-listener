@@ -39,6 +39,9 @@ pub(crate) struct SharedState {
     /// path reconnect loop, which applies + clears it on its next connect (polled
     /// on the recv-timeout tick — the tokio-free hot path can't await a `Notify`).
     pub retarget: Mutex<Option<Retarget>>,
+    /// A flag set if archival to the object store is requested. Set during the
+    /// dr-tail upload, i.e. as a part of PG primary failover.
+    pub archive_backlog_requested: AtomicBool,
 }
 
 impl Default for SharedState {
@@ -48,6 +51,7 @@ impl Default for SharedState {
             sole_acker: AtomicBool::new(false),
             ack_ceiling: AtomicU64::new(u64::MAX),
             retarget: Mutex::new(None),
+            archive_backlog_requested: AtomicBool::new(false),
         }
     }
 }

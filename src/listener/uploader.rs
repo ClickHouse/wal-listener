@@ -1,9 +1,11 @@
 //! Object-storage upload for retained WAL.
 //! Uploads in 2 modes:
-//! - **DR-tail** ([`Uploader::upload_tail`], behind `POST /v1/upload`). Uploads
-//!   retained wal, including partial file to disaster recovery tail.
-//! - **Fallback archival** ([`Uploader::archive_gap`]) — Uploads earlier files
-//!   in the locally retained folder to keep disk space under control.
+//! - **DR-tail** ([`Uploader::upload_tail`]). Uploads retained wal, including the
+//!   partial file, to the disaster-recovery tail (`dr-tail/`) AND requesting async
+//!   upload to the main archive for the new standby setup.
+//! - **Fallback archival** ([`Uploader::archive_completed_segments`]) — uploads complete
+//!   retained segments to the MAIN archive (`wal_005/`), create-if-absent, to keep disk
+//!   use under control when the primary's archiver stalls.
 
 use std::path::Path;
 
@@ -20,6 +22,14 @@ use super::localstore::{DiskFs, RetainedSeg};
 
 /// The dedicated DR-tail prefix under `WALG_S3_PREFIX`.
 const DR_TAIL_SUBDIR: &str = "dr-tail";
+
+/// Result of one fallback-archival pass. `drained` = no candidate was left behind.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ArchiveOutcome {
+    pub uploaded: usize,
+    pub skipped: usize,
+    pub drained: bool,
+}
 
 /// How a segment object is written: `Overwrite` (DR-tail, last-write-wins) vs
 /// `IfAbsent` (fallback archival, create-if-absent — never clobber the primary).
@@ -115,22 +125,17 @@ impl Uploader {
     }
 
     /// Upload up to `max_segments` complete retained segments the primary has not
-    /// archived, in ascending order, each via a create-if-absent PUT. Returns
-    /// `(uploaded, skipped_already_present)`; stops at the first hard PUT error (the
-    /// next sweep retries from there). Each success drops the segment's `<seg>.done`
-    /// marker so the disk manager can free the local copy and a restart won't re-upload
-    /// it (the marker set is read back from disk).
+    /// archived, in ascending order, each via a create-if-absent PUT. Stops at the first
+    /// hard PUT error (the next sweep retries from there). Each success drops the segment's
+    /// `<seg>.done` marker so the disk manager can free the local copy and a restart won't
+    /// re-upload it (the marker set is read back from disk).
     ///
     /// `max_segments` bounds the batch so a slow object store can't stall the disk manager's
-    /// disk-reclaim work (prune + hard-cap + back-pressure) that runs after it — the
-    /// next sweep resumes the backlog where this one stopped. The disk manager decides
-    /// *when* to call this (archiver-stall detection); see
-    /// [`crate::listener::localstore::DiskManager`].
     pub(crate) async fn archive_completed_segments(
         &self,
         last_archived: Option<SegmentName>,
         max_segments: usize,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<ArchiveOutcome> {
         let retained = self
             .disk
             .list_complete()
@@ -138,19 +143,20 @@ impl Uploader {
             .context("scan retained segments")?;
         let already = self.disk.list_archived().await?;
 
-        // Candidates: complete segments strictly beyond the primary's archived gate
-        // (or all of them when it has archived nothing) that we haven't archived
+        // Candidates: complete segments the primary's archived gate does not already prove
+        // durable (or all of them when it has archived nothing) that we haven't archived
         // ourselves, capped at `max_segments`. `retained` is sorted ascending, so the
         // cap keeps the lowest (oldest) segments — the ones nearest the prune frontier.
         let candidates = retained
             .iter()
             .copied()
-            .filter(|s| last_archived.is_none_or(|gate| *s > gate))
+            .filter(|s| !last_archived.is_some_and(|g| s.timeline == g.timeline && *s <= g))
             .filter(|s| !already.contains(s))
             .take(max_segments);
 
         let mut uploaded = 0usize;
         let mut skipped = 0usize;
+        let mut failed = false;
         for seg in candidates {
             let key = self.object_key(&seg, None);
             let path = self.disk.segment_path(&seg);
@@ -165,6 +171,7 @@ impl Uploader {
                         "fallback archive {}: {e:#}",
                         seg.format()
                     );
+                    failed = true;
                     break;
                 }
             }
@@ -177,7 +184,14 @@ impl Uploader {
                 );
             }
         }
-        Ok((uploaded, skipped))
+        // `drained`: every candidate this pass could see is now durable in the shared
+        // archive. A filled batch may have left more behind, and an error definitely did.
+        let drained = !failed && uploaded + skipped < max_segments;
+        Ok(ArchiveOutcome {
+            uploaded,
+            skipped,
+            drained,
+        })
     }
 
     /// Per-segment PUT shared by both lanes: build the object body once (the
@@ -507,11 +521,12 @@ mod fallback_tests {
         up.disk.mark_archived(&seg(3)).await.unwrap();
 
         // Cap at 2 → only the two lowest candidates (2, 4) upload this pass; 5 waits.
-        let (uploaded, skipped) = up
+        let o = up
             .archive_completed_segments(Some(seg(1)), 2)
             .await
             .unwrap();
-        assert_eq!((uploaded, skipped), (2, 0));
+        assert_eq!((o.uploaded, o.skipped), (2, 0));
+        assert!(!o.drained, "the batch filled, so 5 may still be waiting");
 
         // 2 and 4 now carry `.done` markers (plus the pre-existing 3); 1 is below the
         // gate and 5 is beyond the cap, so neither is archived.
@@ -521,5 +536,169 @@ mod fallback_tests {
         assert!(archived.contains(&seg(3)));
         assert!(archived.contains(&seg(4)));
         assert!(!archived.contains(&seg(1)) && !archived.contains(&seg(5)));
+    }
+
+    /// A gate from a NEWER timeline must not exclude an older timeline's backlog.
+    /// SegmentName orders timeline-first, so a plain `s > gate` comparison drops every
+    /// old-timeline segment — which is why a dr-tail failover left them un-archived
+    /// forever. These are exactly the segments that fill the hole.
+    #[tokio::test]
+    async fn archive_completed_segments_ignores_a_gate_from_a_newer_timeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1, 2, 3]); // timeline 1
+        let newer_timeline_gate = SegmentName {
+            timeline: 3,
+            log_id: 0,
+            seg_no: 0,
+        };
+
+        let o = up
+            .archive_completed_segments(Some(newer_timeline_gate), 128)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (o.uploaded, o.skipped),
+            (3, 0),
+            "a newer-timeline gate proves nothing about timeline 1"
+        );
+    }
+
+    /// The whole bug in one test: complete segments reach the MAIN archive, the
+    /// zero-padded in-flight partial reaches ONLY dr-tail. Under create-if-absent a
+    /// partial at a bare `wal_005/` key could never be replaced, so this is the
+    /// difference between fixing the hole and poisoning the archive.
+    #[tokio::test]
+    async fn archive_phase_promotes_complete_segments_and_never_the_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1, 2, 3]);
+        // The in-flight segment: full-size on disk (pre-extended) but still `.partial`.
+        std::fs::write(
+            dir.path().join(format!("{}.partial", seg(4).format())),
+            vec![0u8; 16],
+        )
+        .unwrap();
+
+        // What `POST /v1/upload` does, then what the armed sweep does.
+        up.upload_tail(0, 4 * 16).await.unwrap();
+        let archived = up
+            .archive_completed_segments(None, 128)
+            .await
+            .unwrap()
+            .uploaded;
+
+        // dr-tail carries all four, the partial under its BARE name (what the candidate
+        // replays); the main archive carries only the three complete ones.
+        let dr_tail = objects_under(dir.path(), "dr-tail/wal_005");
+        let main = objects_under(dir.path(), "wal_005");
+        assert_eq!(dr_tail.len(), 4, "dr-tail: {dr_tail:?}");
+        assert!(dr_tail.iter().any(|k| k.starts_with(&seg(4).format())));
+        assert_eq!(archived, 3);
+        assert_eq!(main.len(), 3, "main archive: {main:?}");
+        assert!(
+            !main.iter().any(|k| k.starts_with(&seg(4).format())),
+            "the partial must never reach the main archive: {main:?}"
+        );
+        // No `.done` for the partial either — it is not durable in the shared archive.
+        assert!(!up.disk.list_archived().await.unwrap().contains(&seg(4)));
+    }
+
+    /// A recoverability failure must never become an RPO failure. Here that is
+    /// structural — the archive runs on a later sweep, not in the request — so this
+    /// pins the other half: a totally failing create-if-absent leaves the dr-tail
+    /// objects and gate untouched, and reports nothing archived.
+    #[tokio::test]
+    async fn a_failing_main_archive_leaves_the_dr_tail_result_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let baseline = uploader_with(dir.path(), &[1, 2, 3])
+            .upload_tail(0, 3 * 16)
+            .await
+            .unwrap();
+
+        // Same content, but create-if-absent now fails for every key.
+        let dir2 = tempfile::tempdir().unwrap();
+        for n in [1u32, 2, 3] {
+            std::fs::write(dir2.path().join(seg(n).format()), vec![0u8; 16]).unwrap();
+        }
+        let failing: DynStorage = Arc::new(crate::listener::test_support::PutIfAbsentFails::new(
+            dir2.path().join("store"),
+        ));
+        let up2 = Uploader::new(
+            failing,
+            WalrusSettings::default(),
+            DiskFs::new(dir2.path().to_path_buf(), 16),
+        );
+
+        let tail = up2.upload_tail(0, 3 * 16).await.unwrap();
+        let o = up2.archive_completed_segments(None, 128).await.unwrap();
+
+        assert_eq!(
+            tail, baseline,
+            "dr-tail result must be unaffected by the archive lane"
+        );
+        assert_eq!((o.uploaded, o.skipped), (0, 0));
+        assert!(
+            !o.drained,
+            "a failed PUT must not report the backlog drained"
+        );
+        // Nothing was marked durable, so the next sweep retries the whole backlog.
+        assert!(up2.disk.list_archived().await.unwrap().is_empty());
+    }
+
+    /// `.done` short-circuits before any PUT, so a re-armed sweep is free.
+    #[tokio::test]
+    async fn archive_phase_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1, 2, 3]);
+
+        let first = up.archive_completed_segments(None, 128).await.unwrap();
+        let second = up.archive_completed_segments(None, 128).await.unwrap();
+
+        assert_eq!((first.uploaded, first.skipped, first.drained), (3, 0, true));
+        assert_eq!(
+            (second.uploaded, second.skipped, second.drained),
+            (0, 0, true),
+            "second pass must not re-PUT anything"
+        );
+        assert_eq!(objects_under(dir.path(), "wal_005").len(), 3);
+    }
+
+    /// The archive phase is ungated, so segments from several timelines all land.
+    #[tokio::test]
+    async fn archive_phase_covers_past_timelines() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1]);
+        for tl in [2u32, 3] {
+            let s = SegmentName {
+                timeline: tl,
+                log_id: 0,
+                seg_no: 1,
+            };
+            std::fs::write(dir.path().join(s.format()), vec![0u8; 16]).unwrap();
+        }
+
+        let uploaded = up
+            .archive_completed_segments(None, 128)
+            .await
+            .unwrap()
+            .uploaded;
+
+        assert_eq!(uploaded, 3, "one segment per timeline");
+        assert_eq!(objects_under(dir.path(), "wal_005").len(), 3);
+    }
+
+    /// Object keys written under `store/<prefix>/`, filenames only.
+    fn objects_under(dir: &std::path::Path, prefix: &str) -> Vec<String> {
+        let root = dir.join("store").join(prefix);
+        let Ok(rd) = std::fs::read_dir(&root) else {
+            return vec![];
+        };
+        let mut out: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        out.sort();
+        out
     }
 }

@@ -1,6 +1,7 @@
 //! The primary-poller control loop — the sole-acker decision + the disk-manager
 //! sweep trigger.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -18,9 +19,14 @@ const PEER_STALENESS_MS: u64 = 1500;
 const PEER_CREDIT_POLLS: u32 = 3;
 /// How often to run the disk-manager sweep (retention prune + back-pressure).
 const DISK_MANAGER_INTERVAL: Duration = Duration::from_secs(30);
+/// Cap on a control query time.
+const CONTROL_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Cap on establishing a control connection.
+const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The primary-poller loop: one side SQL connection, one snapshot per tick. Every
-/// tick drives `sole_acker` (fast); every `DISK_MANAGER_INTERVAL` it reads the archived-WAL
+/// tick drives `sole_acker` (fast); dispatches archive_backlog_requested handling.
+/// Every `DISK_MANAGER_INTERVAL` it reads the archived-WAL
 /// gate and fires the disk-manager sweep, which does the retention work: prune, fall-
 /// back-archive a stalled backlog, and apply back-pressure. The caller hands over one
 /// already-connected [`ControlConn`], reused across ticks and rebuilt via `cfg` on
@@ -47,14 +53,29 @@ pub(crate) async fn run(
         let elapsed = started.elapsed();
         let now_ms = elapsed.as_millis() as u64;
 
+        // Honor requested archive with priority, consume with a swap to invoke once.
+        let archive_requested = shared_state
+            .archive_backlog_requested
+            .swap(false, Ordering::AcqRel);
+        if archive_requested {
+            // Skip scheduled iteration in the same loop tick
+            next_disk_manager = elapsed + DISK_MANAGER_INTERVAL;
+            disk_manager.sweep(None, true);
+        }
+
         // Reconnect if the previous tick dropped a broken connection. On failure we
         // stay sole-acker and `continue`, leaving `conn` None — so the next tick
         // re-enters here and retries. "Reconnect" is just "keep looping while None".
         if conn.is_none() {
-            match ControlConn::connect(&cfg).await {
-                Ok(c) => conn = Some(c),
-                Err(e) => {
-                    tracing::warn!(target = "sync_replica", "poller connect failed: {e:#}");
+            match bounded(
+                "poller connect",
+                CONTROL_CONNECT_TIMEOUT,
+                ControlConn::connect(&cfg),
+            )
+            .await
+            {
+                Some(c) => conn = Some(c),
+                None => {
                     // Can't see the peer ⇒ assume it's gone and ack every frame
                     // ourselves (the safe side). Same response as a query failure below.
                     fail_safe(&shared_state);
@@ -67,10 +88,15 @@ pub(crate) async fn run(
         // `conn = None` reassignment in the error arm. NLL ends this binding's borrow
         // at its last use (the query below), so that arm is free to reassign `conn`.
         let c = conn.as_ref().unwrap();
-        let peer = match c.peer_flush_lsn(&cfg.application_name).await {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(target = "sync_replica", "poller query failed: {e:#}");
+        let peer = match bounded(
+            "poller query",
+            CONTROL_QUERY_TIMEOUT,
+            c.peer_flush_lsn(&cfg.application_name),
+        )
+        .await
+        {
+            Some(p) => p,
+            None => {
                 conn = None; // drop the (possibly broken) connection, reconnect next tick
                 fail_safe(&shared_state);
                 continue;
@@ -88,19 +114,17 @@ pub(crate) async fn run(
 
         // Slow cadence: read the archived-WAL gate once and hand it to the disk-manager
         // sweep, which prunes what's durable, fallback-archives the backlog if the
-        // archiver has stalled, and applies back-pressure — all detached. Reading the
-        // gate is the only bit on the poll's critical path. Non-fatal (sole-acker is the
-        // more critical signal).
+        // archiver has stalled, and applies back-pressure.
         if elapsed >= next_disk_manager {
             next_disk_manager = elapsed + DISK_MANAGER_INTERVAL;
-            match conn.as_ref().unwrap().last_archived_wal().await {
-                Ok(last_archived) => disk_manager.sweep(last_archived),
-                Err(e) => {
-                    tracing::warn!(
-                        target = "sync_replica",
-                        "disk manager: read last_archived: {e:#}"
-                    )
-                }
+            if let Some(last_archived) = bounded(
+                "disk manager: read last_archived",
+                CONTROL_QUERY_TIMEOUT,
+                conn.as_ref().unwrap().last_archived_wal(),
+            )
+            .await
+            {
+                disk_manager.sweep(last_archived, false);
             }
         }
     }
@@ -109,6 +133,26 @@ pub(crate) async fn run(
 /// On any poll error, assume sole acker — the safe side (per-frame fsync).
 fn fail_safe(shared_state: &SharedState) {
     shared_state.sole_acker.store(true, Ordering::Relaxed);
+}
+
+/// Bound control loop awaits. Logs and reports `None` on either failure or timeout —
+/// required to keep single-acker check running if other checks in the loop stall
+async fn bounded<T, E: std::fmt::Display>(
+    what: &str,
+    limit: Duration,
+    fut: impl Future<Output = Result<T, E>>,
+) -> Option<T> {
+    match tokio::time::timeout(limit, fut).await {
+        Ok(Ok(v)) => Some(v),
+        Ok(Err(e)) => {
+            tracing::warn!(target = "sync_replica", "{what} failed: {e:#}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(target = "sync_replica", "{what} timed out after {limit:?}");
+            None
+        }
+    }
 }
 
 /// Tracks whether a peer sync standby is making progress, deciding whether this

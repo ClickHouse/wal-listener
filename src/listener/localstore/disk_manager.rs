@@ -4,7 +4,8 @@
 //! controller poller's slow tick) runs ONE sequence:
 //! 1. **prune** retained `<seg>` files already durable in S3 — the primary archived
 //!    them (`<= gate`) or we self-archived them (`<seg>.done` marker);
-//! 2. **fallback-archive** the un-archived backlog IF the primary's archiver has
+//! 2. **fallback-archive** the un-archived backlog IF the control plane has pushed a
+//!    DR-tail (`shared_state.archive_backlog_requested` OR the primary's archiver has
 //!    stalled — detected here from the backlog's size (a share of the retention
 //!    budget) or the age of its oldest segment — by driving the [`Uploader`] inline;
 //! 3. **prune** again what step 2 just made durable;
@@ -105,15 +106,16 @@ impl DiskManager {
         }
     }
 
-    /// One retention pass, given the primary's `last_archived` gate
-    pub(crate) fn sweep(self: &Arc<Self>, last_archived: Option<SegmentName>) {
+    /// One retention pass, given the primary's `last_archived` gate and if it's handling
+    /// forced requested archival.
+    pub(crate) fn sweep(self: &Arc<Self>, last_archived: Option<SegmentName>, requested: bool) {
         // Snapshot the volatile inputs at dispatch time; the work then runs detached.
         let frontier = self.shared_state.fsyncd_lsn.load(Ordering::Acquire);
         let current_ceiling = self.shared_state.ack_ceiling.load(Ordering::Acquire);
         let this = Arc::clone(self);
         tokio::spawn(async move {
             match this
-                .sweep_inner(last_archived, frontier, current_ceiling)
+                .sweep_inner(last_archived, frontier, current_ceiling, requested)
                 .await
             {
                 Ok(ceiling) => {
@@ -144,29 +146,40 @@ impl DiskManager {
         last_archived: Option<SegmentName>,
         frontier: u64,
         current_ceiling: u64,
+        requested: bool,
     ) -> Result<u64> {
         // 1. Prune what the primary (or a prior fallback) already made durable.
         let remaining = self.prune_durable(last_archived).await?;
 
-        // 2. Fallback archival: if the un-archived backlog is too large or too old, the
-        //    primary's archiver has stalled — upload it ourselves.
-        let remaining = if self.archiver_fallback_needed(&remaining).await? {
+        // 2. Fallback archival: either a DR-tail push `requested` it (consumed by `sweep`),
+        // or the archiver looks stalled on its own.
+        let mut drained = true;
+        let remaining = if requested || self.archiver_fallback_needed(&remaining).await? {
             match self
                 .uploader
                 .archive_completed_segments(last_archived, FALLBACK_BATCH_MAX)
                 .await
             {
-                Ok((uploaded, skipped)) => {
+                Ok(outcome) => {
+                    let why = if requested {
+                        "DR-tail request"
+                    } else {
+                        "archiver stall"
+                    };
                     tracing::info!(
                         target = "sync_replica",
-                        "fallback archival: uploaded {uploaded}, skipped {skipped} \
-                         already-present segment(s) to the shared archive"
+                        "fallback archival ({why}): uploaded {}, skipped {} \
+                         already-present segment(s) to the shared archive",
+                        outcome.uploaded,
+                        outcome.skipped
                     );
+                    drained = outcome.drained;
                     // 3. Prune what we just made durable.
                     self.prune_durable(last_archived).await?
                 }
                 Err(e) => {
                     tracing::warn!(target = "sync_replica", "fallback archival: {e:#}");
+                    drained = false;
                     remaining
                 }
             }
@@ -174,13 +187,32 @@ impl DiskManager {
             remaining
         };
 
+        // If the forced requested upload didn't drain its candidates, re-request it.
+        // Re-request archive_backlog until fully drained state reached.
+        if requested {
+            if drained {
+                tracing::info!(
+                    target = "sync_replica",
+                    "DR-tail archive request satisfied: backlog fully promoted to the shared archive"
+                );
+            } else {
+                self.shared_state
+                    .archive_backlog_requested
+                    .store(true, Ordering::Release);
+                tracing::info!(
+                    target = "sync_replica",
+                    "DR-tail archive request re-armed: batch full or upload failed"
+                );
+            }
+        }
+
         // 4. Hard cap (last resort) + back-pressure on what truly remains.
         let remaining = self.hard_cap(remaining).await;
         Ok(self.backpressure_ceiling(remaining.len(), frontier, current_ceiling))
     }
 
-    /// Prune the contiguous run of retained segments already durable in S3 — those at or
-    /// below the primary's archived `gate`, or self-archived (`<seg>.done`). `take_while`
+    /// Prune the contiguous run of retained segments already durable in S3 — those the
+    /// primary's archived `gate` proves, or self-archived (`<seg>.done`). `take_while`
     /// stops at the first not-yet-durable segment so a `wal-fetch` chain keeps no hole;
     /// each removal drops the segment's marker. Returns the still-retained tail.
     async fn prune_durable(&self, gate: Option<SegmentName>) -> Result<Vec<SegmentName>> {
@@ -189,7 +221,9 @@ impl DiskManager {
         let durable = complete
             .iter()
             .copied()
-            .take_while(|s| gate.is_some_and(|g| *s <= g) || archived.contains(s))
+            .take_while(|s| {
+                gate.is_some_and(|g| s.timeline == g.timeline && *s <= g) || archived.contains(s)
+            })
             .count();
         if durable > 0 {
             let n = self.disk.remove_segments(&complete[..durable]).await;
@@ -316,7 +350,7 @@ mod tests {
         dm.disk.mark_archived(&seg(4)).await.unwrap();
 
         let ceiling = dm
-            .sweep_inner(Some(seg(2)), 0x1000, u64::MAX)
+            .sweep_inner(Some(seg(2)), 0x1000, u64::MAX, false)
             .await
             .unwrap();
 
@@ -338,7 +372,7 @@ mod tests {
         dm.disk.mark_archived(&seg(3)).await.unwrap();
         dm.disk.mark_archived(&seg(4)).await.unwrap();
 
-        dm.sweep_inner(Some(seg(1)), 0x1000, u64::MAX)
+        dm.sweep_inner(Some(seg(1)), 0x1000, u64::MAX, false)
             .await
             .unwrap();
 
@@ -352,6 +386,211 @@ mod tests {
         assert!(markers.contains(&seg(3)) && markers.contains(&seg(4)));
     }
 
+    /// After a failover the gate sits on the NEW primary's timeline. SegmentName orders
+    /// timeline-first, so a bare `*s <= gate` declared the whole un-archived OLD-timeline
+    /// backlog durable and deleted it — destroying the only copy of the segments needed
+    /// to close the archive hole. Nothing here is archived, so nothing may be pruned.
+    #[tokio::test]
+    async fn prune_durable_keeps_older_timeline_segments_under_a_newer_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let dm = manager_with(dir.path(), &[1, 2, 3], 4096); // timeline 1
+        let newer_timeline_gate = SegmentName {
+            timeline: 3,
+            log_id: 0,
+            seg_no: 5,
+        };
+
+        let remaining = dm.prune_durable(Some(newer_timeline_gate)).await.unwrap();
+
+        assert_eq!(remaining.len(), 3, "a newer-timeline gate proves nothing");
+        assert_eq!(dm.disk.list_complete().await.unwrap().len(), 3);
+    }
+
+    /// The other direction: a same-timeline gate must still prune, or retention grows
+    /// without bound and back-pressure engages forever.
+    #[tokio::test]
+    async fn prune_durable_still_prunes_same_timeline_at_or_below_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let dm = manager_with(dir.path(), &[1, 2, 3], 4096);
+
+        let remaining = dm.prune_durable(Some(seg(2))).await.unwrap();
+
+        assert_eq!(remaining, vec![seg(3)], "1 and 2 are at/below the gate");
+    }
+
+    /// The self-healing path, and the guard against the retention deadlock: with the
+    /// timeline fix in place the old-timeline backlog must be ARCHIVABLE as well as
+    /// unprunable. If only the prune were fixed, this backlog would be stuck forever
+    /// (no `.done`, filtered out of archival) and back-pressure would pin commits.
+    #[tokio::test]
+    async fn sweep_after_failover_archives_the_old_timeline_backlog_then_prunes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // budget 3 → fallback_share 2; 5 un-archived timeline-1 segments trips the stall.
+        let dm = manager_with(dir.path(), &[1, 2, 3, 4, 5], 48);
+        let newer_timeline_gate = SegmentName {
+            timeline: 4,
+            log_id: 0,
+            seg_no: 9,
+        };
+
+        let ceiling = dm
+            .sweep_inner(Some(newer_timeline_gate), 0x7000, u64::MAX, false)
+            .await
+            .unwrap();
+
+        assert!(
+            dm.disk.list_complete().await.unwrap().is_empty(),
+            "backlog must be archived then pruned, not stranded"
+        );
+        assert_eq!(
+            ceiling,
+            u64::MAX,
+            "no back-pressure once the backlog drains"
+        );
+    }
+
+    /// The request is retired on the ARCHIVE outcome, not on what is still retained — the
+    /// two genuinely differ under live ingest.
+    ///
+    /// The storage double finishes a new segment mid-upload, so it misses that pass's
+    /// candidate scan but is present for the prune after it, where (gate-less, no `.done`)
+    /// it pins `remaining` non-empty. The requested backlog is nonetheless fully archived.
+    /// Keying retirement off `remaining` would re-arm here, and every re-armed sweep would
+    /// meet another fresh segment — re-arming forever and leaving the listener a permanent
+    /// co-archiver of the live stream.
+    #[tokio::test]
+    async fn a_request_is_retired_on_the_archive_outcome_not_the_retained_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [1u32, 2] {
+            std::fs::write(dir.path().join(seg(n).format()), vec![0u8; 16]).unwrap();
+        }
+        let disk = DiskFs::new(dir.path().to_path_buf(), 16);
+        let storage: DynStorage = Arc::new(
+            crate::listener::test_support::CreateIfAbsentFs::new(dir.path().join("store"))
+                .spawning_segment(dir.path().to_path_buf(), &seg(9).format(), 16),
+        );
+        let dm = DiskManager::new(
+            Arc::new(SharedState::default()),
+            disk.clone(),
+            Arc::new(Uploader::new(storage, WalrusSettings::default(), disk)),
+            1600,
+        );
+
+        dm.sweep_inner(None, 0x7000, u64::MAX, true).await.unwrap();
+
+        assert_eq!(
+            dm.disk.list_complete().await.unwrap(),
+            vec![seg(9)],
+            "precondition: the segment that arrived mid-upload stays retained"
+        );
+        assert!(
+            !dm.shared_state
+                .archive_backlog_requested
+                .load(Ordering::Acquire),
+            "the requested backlog drained ⇒ retire, despite seg 9 still retained"
+        );
+    }
+
+    /// A sweep the poller did NOT hand a request must not touch the flag — the poller
+    /// consumed it for exactly one sweep, and a stray write here would either resurrect a
+    /// satisfied request or swallow one armed mid-sweep.
+    #[tokio::test]
+    async fn an_unrequested_sweep_leaves_the_flag_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        // Backlog over the share (2) so the stall heuristic drives this sweep on its own.
+        let dm = manager_with(dir.path(), &[1, 2, 3, 4, 5], 48);
+        dm.shared_state
+            .archive_backlog_requested
+            .store(true, Ordering::Release);
+
+        dm.sweep_inner(None, 0x7000, u64::MAX, false).await.unwrap();
+
+        assert!(
+            dm.shared_state
+                .archive_backlog_requested
+                .load(Ordering::Acquire),
+            "a request armed while an unrequested sweep runs must survive it"
+        );
+    }
+
+    /// The variant's core mechanism: a dr-tail push arms `archive_backlog_requested`, and
+    /// the next sweep promotes the backlog into the main archive EVEN THOUGH the stall
+    /// heuristic would not fire — a small, freshly-written backlog well under the share.
+    /// Without the signal these segments would sit local until `FALLBACK_MAX_AGE`, and be
+    /// deleted outright once the promote bumped the timeline.
+    #[tokio::test]
+    async fn a_dr_tail_request_archives_a_backlog_the_stall_heuristic_would_ignore() {
+        let dir = tempfile::tempdir().unwrap();
+        // Roomy budget (share 50) and 2 fresh segments ⇒ size and age both say "no".
+        let dm = manager_with(dir.path(), &[1, 2], 1600);
+        assert!(
+            !dm.archiver_fallback_needed(&[seg(1), seg(2)])
+                .await
+                .unwrap(),
+            "precondition: the stall heuristic must NOT fire on its own"
+        );
+
+        // `requested` — `sweep` consumed the flag at dispatch and passes it in.
+        let ceiling = dm.sweep_inner(None, 0x7000, u64::MAX, true).await.unwrap();
+
+        assert!(
+            dm.disk.list_complete().await.unwrap().is_empty(),
+            "the armed sweep must archive the backlog and prune it"
+        );
+        assert!(
+            !dm.shared_state
+                .archive_backlog_requested
+                .load(Ordering::Acquire),
+            "drained ⇒ the consumed request is NOT re-armed"
+        );
+        assert_eq!(ceiling, u64::MAX);
+    }
+
+    /// The request must outlive a failed archive attempt, or a transient S3 error would
+    /// silently reopen the hole. `PutIfAbsentFails` fails every create-if-absent, so the
+    /// backlog survives and the consumed request is RE-ARMED for the next sweep.
+    #[tokio::test]
+    async fn a_dr_tail_request_survives_a_failed_archive_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [1u32, 2] {
+            std::fs::write(dir.path().join(seg(n).format()), vec![0u8; 16]).unwrap();
+        }
+        let disk = DiskFs::new(dir.path().to_path_buf(), 16);
+        let failing: DynStorage = Arc::new(crate::listener::test_support::PutIfAbsentFails::new(
+            dir.path().join("store"),
+        ));
+        let dm = DiskManager::new(
+            Arc::new(SharedState::default()),
+            disk.clone(),
+            Arc::new(Uploader::new(
+                failing,
+                WalrusSettings::default(),
+                disk.clone(),
+            )),
+            1600,
+        );
+        // Consumed at dispatch, so it starts CLEAR — only the re-arm can set it.
+        assert!(
+            !dm.shared_state
+                .archive_backlog_requested
+                .load(Ordering::Acquire)
+        );
+
+        dm.sweep_inner(None, 0x7000, u64::MAX, true).await.unwrap();
+
+        assert_eq!(
+            dm.disk.list_complete().await.unwrap(),
+            vec![seg(1), seg(2)],
+            "nothing durable ⇒ nothing pruned"
+        );
+        assert!(
+            dm.shared_state
+                .archive_backlog_requested
+                .load(Ordering::Acquire),
+            "not drained ⇒ the request is re-armed so a later sweep retries"
+        );
+    }
+
     #[tokio::test]
     async fn sweep_inner_fallback_uploads_the_backlog_then_prunes() {
         let dir = tempfile::tempdir().unwrap();
@@ -361,7 +600,7 @@ mod tests {
         // Primary archived nothing (gate None) and the backlog (5) is at/over the share
         // (2) ⇒ archiver looks stalled ⇒ fallback fires: upload all 5 to the shared
         // archive, mark them, then prune them locally — all in this one sweep.
-        let ceiling = dm.sweep_inner(None, 0x7000, u64::MAX).await.unwrap();
+        let ceiling = dm.sweep_inner(None, 0x7000, u64::MAX, false).await.unwrap();
 
         // Local disk fully drained by the fallback → prune cycle …
         assert!(dm.disk.list_complete().await.unwrap().is_empty());

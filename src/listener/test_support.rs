@@ -13,12 +13,41 @@ use walrus::storage::{AsyncReader, ObjectStream, PutIfAbsentOutcome, Result, Sto
 pub(crate) struct CreateIfAbsentFs {
     inner: FsStorage,
     root: PathBuf,
+    /// A complete segment file to drop the first time `put_if_absent` succeeds — emulating
+    /// the receiver finishing a segment WHILE an archive pass uploads, so it is absent from
+    /// that pass's candidate scan but present for the prune after it.
+    spawn: Option<(PathBuf, u64)>,
+    spawned: std::sync::atomic::AtomicBool,
 }
 
 impl CreateIfAbsentFs {
     pub(crate) fn new(root: PathBuf) -> Self {
         let inner = FsStorage::new(root.clone()).expect("FsStorage::new");
-        Self { inner, root }
+        Self {
+            inner,
+            root,
+            spawn: None,
+            spawned: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Drop a `size`-byte file at `retained_dir/name` on the first successful
+    /// `put_if_absent`.
+    pub(crate) fn spawning_segment(mut self, retained_dir: PathBuf, name: &str, size: u64) -> Self {
+        self.spawn = Some((retained_dir.join(name), size));
+        self
+    }
+
+    async fn maybe_spawn(&self) {
+        let Some((path, size)) = &self.spawn else {
+            return;
+        };
+        if self.spawned.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        fs::write(path, vec![0u8; *size as usize])
+            .await
+            .expect("spawn segment");
     }
 }
 
@@ -52,6 +81,7 @@ impl Storage for CreateIfAbsentFs {
                 tokio::io::copy(&mut body, &mut f).await?;
                 f.flush().await?;
                 f.sync_all().await?;
+                self.maybe_spawn().await;
                 Ok(PutIfAbsentOutcome::Created)
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -59,6 +89,58 @@ impl Storage for CreateIfAbsentFs {
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    async fn get(&self, key: &str) -> Result<AsyncReader> {
+        self.inner.get(key).await
+    }
+
+    async fn exists(&self, key: &str) -> Result<bool> {
+        self.inner.exists(key).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<ObjectStream> {
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// `put` succeeds, `put_if_absent` always fails. Lets a test drive the dr-tail lane
+/// (overwrite) to success while the main-archive lane (create-if-absent) errors, which
+/// is how we assert that a recoverability failure never degrades the RPO-critical
+/// dr-tail result.
+pub(crate) struct PutIfAbsentFails {
+    inner: FsStorage,
+}
+
+impl PutIfAbsentFails {
+    pub(crate) fn new(root: PathBuf) -> Self {
+        Self {
+            inner: FsStorage::new(root).expect("FsStorage::new"),
+        }
+    }
+}
+
+#[async_trait]
+impl Storage for PutIfAbsentFails {
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+
+    async fn put(&self, key: &str, body: AsyncReader, size_hint: Option<u64>) -> Result<()> {
+        self.inner.put(key, body, size_hint).await
+    }
+
+    async fn put_if_absent(
+        &self,
+        key: &str,
+        _body: AsyncReader,
+        _size_hint: Option<u64>,
+    ) -> Result<PutIfAbsentOutcome> {
+        Err(std::io::Error::other(format!("put_if_absent refused for {key}")).into())
     }
 
     async fn get(&self, key: &str) -> Result<AsyncReader> {
