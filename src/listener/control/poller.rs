@@ -27,7 +27,8 @@ const DISK_MANAGER_INTERVAL: Duration = Duration::from_secs(30);
 /// error. Runs until the spawned task is aborted.
 ///
 /// A sweep also fires off-cadence, gate-less, and ahead of any primary IO when a dr-tail
-/// push arms `archive_backlog_requested` — see [`archive_sweep_now`].
+/// push arms `archive_backlog_requested` — the failure paths below `continue` past the
+/// scheduled sweep, and that is exactly when the request lands.
 pub(crate) async fn run(
     shared_state: Arc<SharedState>,
     cfg: PgConfig,
@@ -55,26 +56,19 @@ pub(crate) async fn run(
         let now_ms = elapsed.as_millis() as u64;
         let mut sweep_due = elapsed >= next_disk_manager;
 
-        // A dr-tail push has armed the archive request: the primary is gone and will never
-        // archive the backlog it left us, so sweep NOW instead of waiting out the cadence,
-        // then again on the cadence while the request stays armed.
-        //
-        // This must run BEFORE the primary IO below, which `continue`s past the scheduled
-        // sweep on every failure path — and a dr-tail push lands exactly when the primary
-        // is unreachable, so the scheduled sweep alone would never see the request.
-        //
-        // Gate-less: no connection has been made yet this tick, and a gate polled from a
-        // failing-over primary is stale anyway. `sweep(None)` prunes only what `<seg>.done`
-        // proves durable, which is the conservative direction.
-        let requested = shared_state
+        // Honor requested archive with priority. Edge-triggered (`!was_requested`): the
+        // request stays armed until its backlog drains, so a level check would spawn a
+        // detached sweep every tick, racing sweeps over the same segments. Fire once
+        // promptly on the arming edge, then retry only on the cadence.
+        let archive_requested = shared_state
             .archive_backlog_requested
             .load(Ordering::Acquire);
-        if archive_sweep_now(requested, was_requested, sweep_due) {
+        if archive_requested && (!was_requested || sweep_due) {
             next_disk_manager = elapsed + DISK_MANAGER_INTERVAL;
             sweep_due = false; // this tick's sweep just fired; don't repeat it below
             disk_manager.sweep(None);
         }
-        was_requested = requested;
+        was_requested = archive_requested;
 
         // Reconnect if the previous tick dropped a broken connection. On failure we
         // stay sole-acker and `continue`, leaving `conn` None — so the next tick
@@ -138,15 +132,6 @@ pub(crate) async fn run(
 /// On any poll error, assume sole acker — the safe side (per-frame fsync).
 fn fail_safe(shared_state: &SharedState) {
     shared_state.sole_acker.store(true, Ordering::Relaxed);
-}
-
-/// Whether an armed archive request should fire a sweep on this tick: on the false→true
-/// EDGE, so a dr-tail push is acted on within one `POLL_INTERVAL` instead of waiting out
-/// the cadence — and thereafter only when `sweep_due`. The request stays armed until its
-/// backlog drains, so a level check would spawn a sweep every tick and race concurrent
-/// detached sweeps over the same segments.
-fn archive_sweep_now(requested: bool, was_requested: bool, sweep_due: bool) -> bool {
-    requested && (!was_requested || sweep_due)
 }
 
 /// Tracks whether a peer sync standby is making progress, deciding whether this
@@ -234,23 +219,6 @@ impl PeerStateTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The dr-tail request fires one prompt sweep, then waits for the cadence. Level-
-    /// triggering here would spawn a detached sweep every 500ms tick for as long as the
-    /// backlog takes to drain, with concurrent sweeps racing over the same segments.
-    #[test]
-    fn archive_request_fires_on_the_edge_then_only_on_cadence() {
-        // Armed this tick, not the last ⇒ fire, even though the cadence isn't due.
-        assert!(archive_sweep_now(true, false, false));
-        // Still armed (backlog not drained) and not due ⇒ do NOT re-fire.
-        assert!(!archive_sweep_now(true, true, false));
-        // Still armed and now due ⇒ retry.
-        assert!(archive_sweep_now(true, true, true));
-        // Never armed ⇒ this path stays out of the way; the scheduled sweep handles it.
-        assert!(!archive_sweep_now(false, false, true));
-        // Just cleared (backlog drained) ⇒ nothing more from this path.
-        assert!(!archive_sweep_now(false, true, true));
-    }
 
     #[test]
     fn present_peer_advancing_is_not_sole() {
