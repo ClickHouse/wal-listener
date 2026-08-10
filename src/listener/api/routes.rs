@@ -59,9 +59,7 @@ pub(super) async fn route(
 /// Push the retained tail up to `toLsn` to the DR-tail S3 lane and report the
 /// durable+contiguous gate the CP should promote at. `409` when `toLsn` is past
 /// our fsync frontier; `500` when DR-tail S3 isn't configured.
-///
-/// On success this also arms `archive_backlog_requested`, handing the disk manager the
-/// separate job of promoting the same backlog into the MAIN archive.
+/// On success sets `archive_backlog_requested` flag to trigger archive upload.
 async fn upload(req: Request<Incoming>, state: &ApiState) -> Response<Full<Bytes>> {
     let body = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
@@ -128,19 +126,8 @@ async fn upload(req: Request<Incoming>, state: &ApiState) -> Response<Full<Bytes
 
     match uploader.upload_tail(from_lsn, to_lsn).await {
         Ok((n, durable)) => {
-            // A dr-tail push is the definite signal that the primary will NOT archive the
-            // backlog it left us: the CP only asks when the primary is unavailable or is
-            // being promoted away from. `dr-tail/` is a one-shot overlay read only by the
-            // promoting candidate, so unless those segments also reach `wal_005/` every
-            // LATER consumer — the replacement standby, PITR, a fresh clone — hits a
-            // permanent archive hole (which is how a cluster ended up pinned at one acker,
-            // unable to rebuild HA).
-            //
-            // Arm the disk manager rather than uploading here: it already owns the
-            // fallback-archival lane, its sweep is off the promote path (so this cannot
-            // add promote latency or blow the CP's 30s read timeout), and it retries and
-            // resumes across batch bounds for free. Set AFTER the dr-tail push succeeds —
-            // on failure the CP retries the whole request anyway.
+            // Set archive_backlog_requested so the disk manager uploads wal
+            // which the failed primary may have missed uploading
             state
                 .shared_state
                 .archive_backlog_requested
