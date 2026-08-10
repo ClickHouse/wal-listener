@@ -59,6 +59,9 @@ pub(super) async fn route(
 /// Push the retained tail up to `toLsn` to the DR-tail S3 lane and report the
 /// durable+contiguous gate the CP should promote at. `409` when `toLsn` is past
 /// our fsync frontier; `500` when DR-tail S3 isn't configured.
+///
+/// On success this also arms `archive_backlog_requested`, handing the disk manager the
+/// separate job of promoting the same backlog into the MAIN archive.
 async fn upload(req: Request<Incoming>, state: &ApiState) -> Response<Full<Bytes>> {
     let body = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
@@ -124,10 +127,33 @@ async fn upload(req: Request<Incoming>, state: &ApiState) -> Response<Full<Bytes
     };
 
     match uploader.upload_tail(from_lsn, to_lsn).await {
-        Ok((n, durable)) => json(
-            StatusCode::OK,
-            serde_json::json!({ "pushedThroughLsn": format_pg_lsn(durable).to_string(), "segments": n }),
-        ),
+        Ok((n, durable)) => {
+            // A dr-tail push is the definite signal that the primary will NOT archive the
+            // backlog it left us: the CP only asks when the primary is unavailable or is
+            // being promoted away from. `dr-tail/` is a one-shot overlay read only by the
+            // promoting candidate, so unless those segments also reach `wal_005/` every
+            // LATER consumer — the replacement standby, PITR, a fresh clone — hits a
+            // permanent archive hole (which is how a cluster ended up pinned at one acker,
+            // unable to rebuild HA).
+            //
+            // Arm the disk manager rather than uploading here: it already owns the
+            // fallback-archival lane, its sweep is off the promote path (so this cannot
+            // add promote latency or blow the CP's 30s read timeout), and it retries and
+            // resumes across batch bounds for free. Set AFTER the dr-tail push succeeds —
+            // on failure the CP retries the whole request anyway.
+            state
+                .shared_state
+                .archive_backlog_requested
+                .store(true, Ordering::Release);
+            json(
+                StatusCode::OK,
+                serde_json::json!({
+                    "pushedThroughLsn": format_pg_lsn(durable).to_string(),
+                    "segments": n,
+                    "archiveRequested": true,
+                }),
+            )
+        }
         Err(e) => json(
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({ "error": format!("dr-tail upload: {e:#}") }),
@@ -267,7 +293,7 @@ mod tests {
         let shared_state = Arc::new(SharedState::default());
         shared_state.fsyncd_lsn.store(0x2000, Ordering::Release);
         let addr = serve_state(Arc::new(ApiState {
-            shared_state,
+            shared_state: shared_state.clone(),
             uploader: None, // dr-tail S3 disabled
         }))
         .await;
@@ -278,6 +304,71 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), 500);
+        assert!(
+            !shared_state
+                .archive_backlog_requested
+                .load(Ordering::Acquire),
+            "a request that never pushed a dr-tail must not arm the archive"
+        );
+    }
+
+    /// A successful dr-tail push hands the main-archive job to the disk manager. The
+    /// upload itself is exercised in `uploader`; here we only pin the handoff, since a
+    /// dropped flag means the archive hole silently stays open.
+    #[tokio::test]
+    async fn upload_arms_the_archive_request_for_the_disk_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = crate::listener::localstore::DiskFs::new(dir.path().to_path_buf(), 16);
+        std::fs::write(
+            dir.path().join(
+                walrus::pg::wal::segment::SegmentName {
+                    timeline: 1,
+                    log_id: 0,
+                    seg_no: 1,
+                }
+                .format(),
+            ),
+            vec![0u8; 16],
+        )
+        .unwrap();
+        let storage: walrus::storage::DynStorage = Arc::new(
+            crate::listener::test_support::CreateIfAbsentFs::new(dir.path().join("store")),
+        );
+        let uploader = Arc::new(crate::listener::Uploader::new(
+            storage,
+            walrus::config::Settings::default(),
+            disk,
+        ));
+
+        let shared_state = Arc::new(SharedState::default());
+        shared_state.fsyncd_lsn.store(2 * 16, Ordering::Release);
+        assert!(
+            !shared_state
+                .archive_backlog_requested
+                .load(Ordering::Acquire)
+        );
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state: shared_state.clone(),
+            uploader: Some(uploader),
+        }))
+        .await;
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/upload"))
+            .body(r#"{"toLsn":"0/20"}"#) // 2 * 16 = 0x20, at the frontier
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), 200);
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["archiveRequested"], true);
+        assert!(
+            shared_state
+                .archive_backlog_requested
+                .load(Ordering::Acquire),
+            "the disk manager's next sweep must find the request armed"
+        );
     }
 
     #[tokio::test]

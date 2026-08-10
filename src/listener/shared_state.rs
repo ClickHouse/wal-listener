@@ -39,6 +39,14 @@ pub(crate) struct SharedState {
     /// path reconnect loop, which applies + clears it on its next connect (polled
     /// on the recv-timeout tick — the tokio-free hot path can't await a `Notify`).
     pub retarget: Mutex<Option<Retarget>>,
+    /// A DR-tail push has happened, so the primary will NOT archive its backlog and the
+    /// disk manager must promote it into the shared archive itself. The one field with
+    /// two writers: SET by the control API (`upload`), CLEARED by the disk manager sweep
+    /// once the backlog is provably drained. Safe because the only transitions are
+    /// set-true and clear-once-empty, so a set landing mid-sweep is either honoured by
+    /// that sweep or survives it — the clear is conditional on an empty backlog, which is
+    /// precisely the request already being satisfied.
+    pub archive_backlog_requested: AtomicBool,
 }
 
 impl Default for SharedState {
@@ -48,6 +56,7 @@ impl Default for SharedState {
             sole_acker: AtomicBool::new(false),
             ack_ceiling: AtomicU64::new(u64::MAX),
             retarget: Mutex::new(None),
+            archive_backlog_requested: AtomicBool::new(false),
         }
     }
 }

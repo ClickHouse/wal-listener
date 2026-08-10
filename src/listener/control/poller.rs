@@ -47,6 +47,16 @@ pub(crate) async fn run(
         let elapsed = started.elapsed();
         let now_ms = elapsed.as_millis() as u64;
 
+        // Claim the slow cadence BEFORE any fallible primary IO, so the sweep survives
+        // the paths that `continue` past it. Retention has to keep running while the
+        // primary is unreachable: that is exactly when a dr-tail push arms
+        // `archive_backlog_requested` and the backlog needs promoting into the main
+        // archive. A dead primary must not starve it.
+        let sweep_due = elapsed >= next_disk_manager;
+        if sweep_due {
+            next_disk_manager = elapsed + DISK_MANAGER_INTERVAL;
+        }
+
         // Reconnect if the previous tick dropped a broken connection. On failure we
         // stay sole-acker and `continue`, leaving `conn` None — so the next tick
         // re-enters here and retries. "Reconnect" is just "keep looping while None".
@@ -58,6 +68,9 @@ pub(crate) async fn run(
                     // Can't see the peer ⇒ assume it's gone and ack every frame
                     // ourselves (the safe side). Same response as a query failure below.
                     fail_safe(&shared_state);
+                    if sweep_due {
+                        disk_manager.sweep(None);
+                    }
                     continue;
                 }
             }
@@ -73,6 +86,9 @@ pub(crate) async fn run(
                 tracing::warn!(target = "sync_replica", "poller query failed: {e:#}");
                 conn = None; // drop the (possibly broken) connection, reconnect next tick
                 fail_safe(&shared_state);
+                if sweep_due {
+                    disk_manager.sweep(None);
+                }
                 continue;
             }
         };
@@ -88,18 +104,20 @@ pub(crate) async fn run(
 
         // Slow cadence: read the archived-WAL gate once and hand it to the disk-manager
         // sweep, which prunes what's durable, fallback-archives the backlog if the
-        // archiver has stalled, and applies back-pressure — all detached. Reading the
-        // gate is the only bit on the poll's critical path. Non-fatal (sole-acker is the
-        // more critical signal).
-        if elapsed >= next_disk_manager {
-            next_disk_manager = elapsed + DISK_MANAGER_INTERVAL;
+        // archiver has stalled or a dr-tail push asked for it, and applies back-pressure
+        // — all detached. Reading the gate is the only bit on the poll's critical path.
+        // Non-fatal (sole-acker is the more critical signal): on failure sweep gate-less,
+        // which prunes only what `<seg>.done` proves durable — conservative, and it keeps
+        // archival and back-pressure alive.
+        if sweep_due {
             match conn.as_ref().unwrap().last_archived_wal().await {
                 Ok(last_archived) => disk_manager.sweep(last_archived),
                 Err(e) => {
                     tracing::warn!(
                         target = "sync_replica",
                         "disk manager: read last_archived: {e:#}"
-                    )
+                    );
+                    disk_manager.sweep(None);
                 }
             }
         }
