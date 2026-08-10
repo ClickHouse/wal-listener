@@ -23,6 +23,15 @@ use super::localstore::{DiskFs, RetainedSeg};
 /// The dedicated DR-tail prefix under `WALG_S3_PREFIX`.
 const DR_TAIL_SUBDIR: &str = "dr-tail";
 
+/// Result of one fallback-archival pass. `drained` = no candidate was left behind, so a
+/// DR-tail archive request is satisfied; a filled batch or a PUT error leaves it `false`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ArchiveOutcome {
+    pub uploaded: usize,
+    pub skipped: usize,
+    pub drained: bool,
+}
+
 /// How a segment object is written: `Overwrite` (DR-tail, last-write-wins) vs
 /// `IfAbsent` (fallback archival, create-if-absent — never clobber the primary).
 #[derive(Clone, Copy)]
@@ -117,19 +126,23 @@ impl Uploader {
     }
 
     /// Upload up to `max_segments` complete retained segments the primary has not
-    /// archived, in ascending order, each via a create-if-absent PUT. Returns
-    /// `(uploaded, skipped_already_present)`; stops at the first hard PUT error (the
-    /// next sweep retries from there). Each success drops the segment's `<seg>.done`
-    /// marker so the disk manager can free the local copy and a restart won't re-upload
-    /// it (the marker set is read back from disk).
+    /// archived, in ascending order, each via a create-if-absent PUT. Stops at the first
+    /// hard PUT error (the next sweep retries from there). Each success drops the segment's
+    /// `<seg>.done` marker so the disk manager can free the local copy and a restart won't
+    /// re-upload it (the marker set is read back from disk).
+    ///
+    /// Reports [`ArchiveOutcome`], whose `drained` is what tells a caller its backlog is
+    /// fully archived — no timeline filter applies here, so that covers every retained
+    /// timeline, not just the live one.
     ///
     /// `max_segments` bounds the batch so a slow object store can't stall the disk manager's
-    /// disk-reclaim work (prune + hard-cap + back-pressure) that runs after it — the
+    /// disk-reclaim work (prune + hard-cap + back-pressure) that runs after it — the next
+    /// sweep resumes the backlog where this one stopped.
     pub(crate) async fn archive_completed_segments(
         &self,
         last_archived: Option<SegmentName>,
         max_segments: usize,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<ArchiveOutcome> {
         let retained = self
             .disk
             .list_complete()
@@ -150,6 +163,7 @@ impl Uploader {
 
         let mut uploaded = 0usize;
         let mut skipped = 0usize;
+        let mut failed = false;
         for seg in candidates {
             let key = self.object_key(&seg, None);
             let path = self.disk.segment_path(&seg);
@@ -164,6 +178,7 @@ impl Uploader {
                         "fallback archive {}: {e:#}",
                         seg.format()
                     );
+                    failed = true;
                     break;
                 }
             }
@@ -176,7 +191,14 @@ impl Uploader {
                 );
             }
         }
-        Ok((uploaded, skipped))
+        // `drained`: every candidate this pass could see is now durable in the shared
+        // archive. A filled batch may have left more behind, and an error definitely did.
+        let drained = !failed && uploaded + skipped < max_segments;
+        Ok(ArchiveOutcome {
+            uploaded,
+            skipped,
+            drained,
+        })
     }
 
     /// Per-segment PUT shared by both lanes: build the object body once (the
@@ -506,11 +528,12 @@ mod fallback_tests {
         up.disk.mark_archived(&seg(3)).await.unwrap();
 
         // Cap at 2 → only the two lowest candidates (2, 4) upload this pass; 5 waits.
-        let (uploaded, skipped) = up
+        let o = up
             .archive_completed_segments(Some(seg(1)), 2)
             .await
             .unwrap();
-        assert_eq!((uploaded, skipped), (2, 0));
+        assert_eq!((o.uploaded, o.skipped), (2, 0));
+        assert!(!o.drained, "the batch filled, so 5 may still be waiting");
 
         // 2 and 4 now carry `.done` markers (plus the pre-existing 3); 1 is below the
         // gate and 5 is beyond the cap, so neither is archived.
@@ -536,13 +559,13 @@ mod fallback_tests {
             seg_no: 0,
         };
 
-        let (uploaded, skipped) = up
+        let o = up
             .archive_completed_segments(Some(newer_timeline_gate), 128)
             .await
             .unwrap();
 
         assert_eq!(
-            (uploaded, skipped),
+            (o.uploaded, o.skipped),
             (3, 0),
             "a newer-timeline gate proves nothing about timeline 1"
         );
@@ -565,7 +588,11 @@ mod fallback_tests {
 
         // What `POST /v1/upload` does, then what the armed sweep does.
         up.upload_tail(0, 4 * 16).await.unwrap();
-        let (archived, _) = up.archive_completed_segments(None, 128).await.unwrap();
+        let archived = up
+            .archive_completed_segments(None, 128)
+            .await
+            .unwrap()
+            .uploaded;
 
         // dr-tail carries all four, the partial under its BARE name (what the candidate
         // replays); the main archive carries only the three complete ones.
@@ -610,13 +637,17 @@ mod fallback_tests {
         );
 
         let tail = up2.upload_tail(0, 3 * 16).await.unwrap();
-        let (archived, skipped) = up2.archive_completed_segments(None, 128).await.unwrap();
+        let o = up2.archive_completed_segments(None, 128).await.unwrap();
 
         assert_eq!(
             tail, baseline,
             "dr-tail result must be unaffected by the archive lane"
         );
-        assert_eq!((archived, skipped), (0, 0));
+        assert_eq!((o.uploaded, o.skipped), (0, 0));
+        assert!(
+            !o.drained,
+            "a failed PUT must not report the backlog drained"
+        );
         // Nothing was marked durable, so the next sweep retries the whole backlog.
         assert!(up2.disk.list_archived().await.unwrap().is_empty());
     }
@@ -630,8 +661,12 @@ mod fallback_tests {
         let first = up.archive_completed_segments(None, 128).await.unwrap();
         let second = up.archive_completed_segments(None, 128).await.unwrap();
 
-        assert_eq!(first, (3, 0));
-        assert_eq!(second, (0, 0), "second pass must not re-PUT anything");
+        assert_eq!((first.uploaded, first.skipped, first.drained), (3, 0, true));
+        assert_eq!(
+            (second.uploaded, second.skipped, second.drained),
+            (0, 0, true),
+            "second pass must not re-PUT anything"
+        );
         assert_eq!(objects_under(dir.path(), "wal_005").len(), 3);
     }
 
@@ -649,7 +684,11 @@ mod fallback_tests {
             std::fs::write(dir.path().join(s.format()), vec![0u8; 16]).unwrap();
         }
 
-        let (uploaded, _) = up.archive_completed_segments(None, 128).await.unwrap();
+        let uploaded = up
+            .archive_completed_segments(None, 128)
+            .await
+            .unwrap()
+            .uploaded;
 
         assert_eq!(uploaded, 3, "one segment per timeline");
         assert_eq!(objects_under(dir.path(), "wal_005").len(), 3);

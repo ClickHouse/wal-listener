@@ -20,15 +20,12 @@ const PEER_CREDIT_POLLS: u32 = 3;
 const DISK_MANAGER_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The primary-poller loop: one side SQL connection, one snapshot per tick. Every
-/// tick drives `sole_acker` (fast); every `DISK_MANAGER_INTERVAL` it reads the archived-WAL
+/// tick drives `sole_acker` (fast); dispatches archive_backlog_requested handling.
+/// Every `DISK_MANAGER_INTERVAL` it reads the archived-WAL
 /// gate and fires the disk-manager sweep, which does the retention work: prune, fall-
 /// back-archive a stalled backlog, and apply back-pressure. The caller hands over one
 /// already-connected [`ControlConn`], reused across ticks and rebuilt via `cfg` on
 /// error. Runs until the spawned task is aborted.
-///
-/// A sweep also fires off-cadence, gate-less, and ahead of any primary IO when a dr-tail
-/// push arms `archive_backlog_requested` — the failure paths below `continue` past the
-/// scheduled sweep, and that is exactly when the request lands.
 pub(crate) async fn run(
     shared_state: Arc<SharedState>,
     cfg: PgConfig,

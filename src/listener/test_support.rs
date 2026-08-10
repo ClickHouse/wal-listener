@@ -13,12 +13,41 @@ use walrus::storage::{AsyncReader, ObjectStream, PutIfAbsentOutcome, Result, Sto
 pub(crate) struct CreateIfAbsentFs {
     inner: FsStorage,
     root: PathBuf,
+    /// A complete segment file to drop the first time `put_if_absent` succeeds — emulating
+    /// the receiver finishing a segment WHILE an archive pass uploads, so it is absent from
+    /// that pass's candidate scan but present for the prune after it.
+    spawn: Option<(PathBuf, u64)>,
+    spawned: std::sync::atomic::AtomicBool,
 }
 
 impl CreateIfAbsentFs {
     pub(crate) fn new(root: PathBuf) -> Self {
         let inner = FsStorage::new(root.clone()).expect("FsStorage::new");
-        Self { inner, root }
+        Self {
+            inner,
+            root,
+            spawn: None,
+            spawned: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Drop a `size`-byte file at `retained_dir/name` on the first successful
+    /// `put_if_absent`.
+    pub(crate) fn spawning_segment(mut self, retained_dir: PathBuf, name: &str, size: u64) -> Self {
+        self.spawn = Some((retained_dir.join(name), size));
+        self
+    }
+
+    async fn maybe_spawn(&self) {
+        let Some((path, size)) = &self.spawn else {
+            return;
+        };
+        if self.spawned.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        fs::write(path, vec![0u8; *size as usize])
+            .await
+            .expect("spawn segment");
     }
 }
 
@@ -52,6 +81,7 @@ impl Storage for CreateIfAbsentFs {
                 tokio::io::copy(&mut body, &mut f).await?;
                 f.flush().await?;
                 f.sync_all().await?;
+                self.maybe_spawn().await;
                 Ok(PutIfAbsentOutcome::Created)
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {

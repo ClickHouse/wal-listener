@@ -153,13 +153,14 @@ impl DiskManager {
 
         // 2. Fallback archival: either a DR-tail push `requested` it (consumed by `sweep`),
         // or the archiver looks stalled on its own.
+        let mut drained = true;
         let remaining = if requested || self.archiver_fallback_needed(&remaining).await? {
             match self
                 .uploader
                 .archive_completed_segments(last_archived, FALLBACK_BATCH_MAX)
                 .await
             {
-                Ok((uploaded, skipped)) => {
+                Ok(outcome) => {
                     let why = if requested {
                         "DR-tail request"
                     } else {
@@ -167,14 +168,18 @@ impl DiskManager {
                     };
                     tracing::info!(
                         target = "sync_replica",
-                        "fallback archival ({why}): uploaded {uploaded}, skipped {skipped} \
-                         already-present segment(s) to the shared archive"
+                        "fallback archival ({why}): uploaded {}, skipped {} \
+                         already-present segment(s) to the shared archive",
+                        outcome.uploaded,
+                        outcome.skipped
                     );
+                    drained = outcome.drained;
                     // 3. Prune what we just made durable.
                     self.prune_durable(last_archived).await?
                 }
                 Err(e) => {
                     tracing::warn!(target = "sync_replica", "fallback archival: {e:#}");
+                    drained = false;
                     remaining
                 }
             }
@@ -182,9 +187,16 @@ impl DiskManager {
             remaining
         };
 
-        // If the forced requested upload didn't drain the files list, re-request it.
+        // If the forced requested upload didn't drain its candidates, re-request it.
+        //
+        // Keyed on the ARCHIVE outcome, not on what is still retained. Those differ: this
+        // sweep runs gate-less (the poller has no fresh gate at failover), so a segment the
+        // new primary archived itself is neither `<seg>.done` nor gate-proven and stays in
+        // `remaining`, as does anything that merely arrived while the upload was running.
+        // Under live ingest that is nearly always non-empty, which would re-arm the request
+        // forever and turn the listener into a permanent co-archiver of the live stream.
         if requested {
-            if remaining.is_empty() {
+            if drained {
                 tracing::info!(
                     target = "sync_replica",
                     "DR-tail archive request satisfied: backlog fully promoted to the shared archive"
@@ -195,8 +207,7 @@ impl DiskManager {
                     .store(true, Ordering::Release);
                 tracing::info!(
                     target = "sync_replica",
-                    "DR-tail archive request re-armed: {} segment(s) still un-archived",
-                    remaining.len()
+                    "DR-tail archive request re-armed: batch full or upload failed"
                 );
             }
         }
@@ -447,6 +458,48 @@ mod tests {
             ceiling,
             u64::MAX,
             "no back-pressure once the backlog drains"
+        );
+    }
+
+    /// The request is retired on the ARCHIVE outcome, not on what is still retained — the
+    /// two genuinely differ under live ingest.
+    ///
+    /// The storage double finishes a new segment mid-upload, so it misses that pass's
+    /// candidate scan but is present for the prune after it, where (gate-less, no `.done`)
+    /// it pins `remaining` non-empty. The requested backlog is nonetheless fully archived.
+    /// Keying retirement off `remaining` would re-arm here, and every re-armed sweep would
+    /// meet another fresh segment — re-arming forever and leaving the listener a permanent
+    /// co-archiver of the live stream.
+    #[tokio::test]
+    async fn a_request_is_retired_on_the_archive_outcome_not_the_retained_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [1u32, 2] {
+            std::fs::write(dir.path().join(seg(n).format()), vec![0u8; 16]).unwrap();
+        }
+        let disk = DiskFs::new(dir.path().to_path_buf(), 16);
+        let storage: DynStorage = Arc::new(
+            crate::listener::test_support::CreateIfAbsentFs::new(dir.path().join("store"))
+                .spawning_segment(dir.path().to_path_buf(), &seg(9).format(), 16),
+        );
+        let dm = DiskManager::new(
+            Arc::new(SharedState::default()),
+            disk.clone(),
+            Arc::new(Uploader::new(storage, WalrusSettings::default(), disk)),
+            1600,
+        );
+
+        dm.sweep_inner(None, 0x7000, u64::MAX, true).await.unwrap();
+
+        assert_eq!(
+            dm.disk.list_complete().await.unwrap(),
+            vec![seg(9)],
+            "precondition: the segment that arrived mid-upload stays retained"
+        );
+        assert!(
+            !dm.shared_state
+                .archive_backlog_requested
+                .load(Ordering::Acquire),
+            "the requested backlog drained ⇒ retire, despite seg 9 still retained"
         );
     }
 
