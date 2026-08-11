@@ -70,15 +70,37 @@ def images(tmp_path_factory):
 
 
 class Stack:
-    """Resolved handle to the running compose stack: the ephemeral host ports Docker
-    assigned (fixed ports collide on shared boxes / CI runners)."""
+    """Handle to the running compose stack: container addresses plus the fault-injection
+    primitives the scenario tests drive it with."""
 
     def __init__(self, compose):
         self.compose = compose
-        self.primary = _container_ip(compose, "primary")
-        self.standby = _container_ip(compose, "standby")
-        self.minio = _container_ip(compose, "minio")
-        self.receiver = _container_ip(compose, "receiver")
+
+    # --- addresses -------------------------------------------------------------
+    # Resolved per access, never cached. Docker hands out addresses from a shared
+    # pool, so a container revived by the restart policy can take an IP another
+    # service just released: stopping the primary and crashing the receiver was
+    # observed to make the two SWAP addresses (primary .3/receiver .5 -> receiver
+    # .3/primary .5). An address cached before a restart then silently points at the
+    # wrong container — the control API "never binds" because you are talking to
+    # Postgres, and the receiver "never rejoins" because you are asking the receiver.
+    # Raises while a container is stopped; every caller polls inside a try/except.
+
+    @property
+    def primary(self) -> str:
+        return _container_ip(self.compose, "primary")
+
+    @property
+    def standby(self) -> str:
+        return _container_ip(self.compose, "standby")
+
+    @property
+    def minio(self) -> str:
+        return _container_ip(self.compose, "minio")
+
+    @property
+    def receiver(self) -> str:
+        return _container_ip(self.compose, "receiver")
 
     # --- fault-injection primitives (for the scenario tests) --------------------
     def _dc(self, *args):
@@ -105,12 +127,21 @@ class Stack:
         """Hard-crash the service's main process by SIGKILL (the service runs under
         Docker's init, so `proc` is a child, not PID 1 — the kernel would drop a SIGKILL
         aimed at PID 1 from inside the namespace). The child's death makes the container
-        exit non-zero, so `restart: on-failure` revives it in place (same IP). `docker
-        kill`/`stop` are treated as intentional and would NOT restart. Verify with
-        `restart_count`."""
+        exit non-zero, so `restart: on-failure` revives it. `docker kill`/`stop` are
+        treated as intentional and would NOT restart. Verify with `restart_count`.
+
+        The revived container does NOT necessarily keep its IP — never hold one across
+        this call; see the addresses note above."""
         subprocess.run(
             [*self.compose, "exec", "-T", service, "pkill", "-KILL", "-x", proc],
             check=False,
+        )
+
+    def exec_in(self, service: str, *cmd: str) -> subprocess.CompletedProcess:
+        """Run a command inside a running service container (non-fatal on failure)."""
+        return subprocess.run(
+            [*self.compose, "exec", "-T", service, *cmd],
+            capture_output=True, text=True, check=False,
         )
 
     def restart_count(self, service: str) -> int:
@@ -304,8 +335,14 @@ class _MtlsAdapter(HTTPAdapter):
 class Control:
     """The receiver's mTLS control API, reached with the pinned client cert."""
 
-    def __init__(self, url, session):
-        self.url, self.session = url, session
+    def __init__(self, base_url, session):
+        """`base_url` is a callable, not a string: the receiver's address is resolved
+        per request because container IPs move across restarts (see `Stack.primary`)."""
+        self._base_url, self.session = base_url, session
+
+    @property
+    def url(self):
+        return self._base_url()
 
     def get(self, path):
         return self.session.get(f"{self.url}{path}", timeout=5)
@@ -324,7 +361,7 @@ def control(stack):
         "https://",
         _MtlsAdapter(str(out / "ca.crt"), str(out / "cp.crt"), str(out / "cp.key")),
     )
-    return Control(f"https://{stack.receiver}:8444", session)
+    return Control(lambda: f"https://{stack.receiver}:8444", session)
 
 
 @pytest.fixture
@@ -339,6 +376,6 @@ def mtls_control(stack):
         cert = str(out / f"{cert_stem}.crt") if cert_stem else None
         key = str(out / f"{cert_stem}.key") if cert_stem else None
         session.mount("https://", _MtlsAdapter(str(out / "ca.crt"), cert, key))
-        return Control(f"https://{stack.receiver}:8444", session)
+        return Control(lambda: f"https://{stack.receiver}:8444", session)
 
     return make

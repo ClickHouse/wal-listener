@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use postgres_protocol::message::backend::Message;
 
 use super::conn::SyncReplicationConn;
-use walrus::pg::backup::format_pg_lsn;
+use walrus::pg::backup::{format_pg_lsn, parse_pg_lsn};
 use walrus::pg::replication::conn::{error_code, error_message};
 use walrus::pg::wal::receive::lsn_to_timeline;
 
@@ -58,6 +58,22 @@ impl SyncReplicationConn {
             bail!("IDENTIFY_SYSTEM returned timeline 0");
         }
         Ok(tli)
+    }
+
+    /// `IDENTIFY_SYSTEM` -> the server's current WAL position (`xlogpos`).
+    ///
+    /// Cold start only: a receiver with nothing retained has no position of its own
+    /// and starts streaming from wherever the primary is now. Read over the
+    /// replication connection the hot path already holds, so the tokio-free receive
+    /// thread never needs the async control connection.
+    pub(crate) fn current_wal_position(&mut self) -> Result<u64> {
+        let rows = self.query_rows("IDENTIFY_SYSTEM")?;
+        let pos = rows
+            .first()
+            .and_then(|cols| cols.get(2))
+            .and_then(|c| c.as_deref())
+            .ok_or_else(|| anyhow!("IDENTIFY_SYSTEM returned no xlogpos"))?;
+        parse_pg_lsn(pos).context("IDENTIFY_SYSTEM xlogpos parse")
     }
 
     /// `TIMELINE_HISTORY <tli>` -> (filename, contents), `None` when the server

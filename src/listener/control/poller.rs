@@ -28,13 +28,15 @@ const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// tick drives `sole_acker` (fast); dispatches archive_backlog_requested handling.
 /// Every `DISK_MANAGER_INTERVAL` it reads the archived-WAL
 /// gate and fires the disk-manager sweep, which does the retention work: prune, fall-
-/// back-archive a stalled backlog, and apply back-pressure. The caller hands over one
-/// already-connected [`ControlConn`], reused across ticks and rebuilt via `cfg` on
-/// error. Runs until the spawned task is aborted.
+/// back-archive a stalled backlog, and apply back-pressure.
+///
+/// Owns its own [`ControlConn`] end to end: it starts with none and connects on the
+/// first tick through the same retry path that handles a mid-flight drop, so a primary
+/// that is down at startup is just the reconnect case and never blocks the receiver
+/// from coming up. Runs until the spawned task is aborted.
 pub(crate) async fn run(
     shared_state: Arc<SharedState>,
     cfg: PgConfig,
-    control: ControlConn,
     disk_manager: Arc<DiskManager>,
 ) {
     let mut peer_state = PeerStateTracker::new(PEER_STALENESS_MS);
@@ -43,7 +45,9 @@ pub(crate) async fn run(
     // Stay on the fixed POLL_INTERVAL grid: if a tick's work overruns (slow query
     // or a reconnect), skip the missed slot(s) rather than firing a catch-up burst.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut conn: Option<ControlConn> = Some(control);
+    // `None` ⇒ the first tick connects. Tokio's interval fires its first tick
+    // immediately, so this costs no startup latency.
+    let mut conn: Option<ControlConn> = None;
     // Next scheduled disk-manager sweep, gated on wall-clock time rather than a tick
     // count so a skipped tick (MissedTickBehavior::Skip, under overrun) can't stretch
     // the disk manager cadence. `ZERO` ⇒ the first sweep runs on the first tick.
@@ -63,7 +67,8 @@ pub(crate) async fn run(
             disk_manager.sweep(None, true);
         }
 
-        // Reconnect if the previous tick dropped a broken connection. On failure we
+        // Connect if we hold none — the first tick, or a previous tick dropped a
+        // broken connection; the two cases are deliberately the same. On failure we
         // stay sole-acker and `continue`, leaving `conn` None — so the next tick
         // re-enters here and retries. "Reconnect" is just "keep looping while None".
         if conn.is_none() {
