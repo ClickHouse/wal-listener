@@ -8,6 +8,8 @@ use anyhow::{Context, Result};
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::wal::segment::SegmentName;
 
+use super::recovery_mark;
+
 pub(crate) struct SyncSegmentWriter {
     seg_size: u64,
     timeline: u32,
@@ -100,10 +102,14 @@ impl SyncSegmentWriter {
             self.rotate()?;
         }
         let seg = self.segment_for_lsn(lsn);
+
+        // Clear the recovery mark once new writes starting.
+        recovery_mark::clear(&self.archive_dir);
         let path = self.archive_dir.join(format!("{}.partial", seg.format()));
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(true)
+            .read(true)
             .write(true)
             .open(&path)
             .with_context(|| format!("open {}", path.display()))?;
@@ -164,13 +170,25 @@ impl SyncSegmentWriter {
             bytes_written,
         } = cur;
         file.sync_all()?;
-        drop(file);
         let start = name.start_lsn(self.seg_size);
         if bytes_written == 0 {
+            drop(file);
             let _ = std::fs::remove_file(&path);
+            recovery_mark::clear(&self.archive_dir);
             return Ok(Some(start));
         }
         let durable = start + bytes_written;
+        // Persist recovery marker.
+        if let Err(e) =
+            recovery_mark::record(&self.archive_dir, &file, &name, durable, bytes_written)
+        {
+            tracing::warn!(
+                target = "wal_receive",
+                "record durable watermark for {}: {e:#}",
+                name.format()
+            );
+        }
+        drop(file);
         let raised = frontier.fetch_max(durable, Ordering::Release).max(durable);
         tracing::info!(
             target = "wal_receive",
@@ -305,6 +323,63 @@ mod tests {
             bytes[12..].iter().all(|&b| b == 0),
             "trailing zero pad intact"
         );
+    }
+
+    /// The full restart contract: finalize stamps the LSN it fsync'd through, and
+    /// `DiskFs::recover_position` reads that exact frontier back.
+    #[tokio::test]
+    async fn finalize_partial_records_a_watermark_recover_position_reads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_size = 16u64;
+        let mut w = writer(dir.path(), seg_size);
+        w.write(0, &[0xCD; 5]).unwrap();
+        let name = w.current.as_ref().unwrap().name;
+        w.finalize_partial(&AtomicU64::new(0)).unwrap();
+
+        let body = std::fs::read_to_string(recovery_mark::path(dir.path())).unwrap();
+        assert_eq!(
+            body.trim(),
+            format!("{} 5 {}", name.format(), crc32c::crc32c(&[0xCD; 5])),
+            "the mark names the partial, the LSN, and a CRC of its valid prefix"
+        );
+
+        let disk = super::super::fs::DiskFs::new(dir.path().to_path_buf(), seg_size);
+        assert_eq!(
+            disk.recover_position().await.unwrap(),
+            Some(5),
+            "restart recovers the fsync'd LSN"
+        );
+    }
+
+    #[test]
+    fn re_initializing_a_segment_clears_the_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = writer(dir.path(), 16);
+        w.write(0, &[0xCD; 5]).unwrap();
+        w.finalize_partial(&AtomicU64::new(0)).unwrap();
+        assert!(recovery_mark::path(dir.path()).exists());
+
+        // The primary is back: the writer truncates and refills the same segment, so
+        // the mark must be gone BEFORE the refill — it no longer describes the file.
+        w.ensure_current(0).unwrap();
+        assert!(
+            !recovery_mark::path(dir.path()).exists(),
+            "a stale watermark would claim bytes the refill has not written back"
+        );
+    }
+
+    #[test]
+    fn refilling_a_segment_to_completion_leaves_no_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_size = 16u64;
+        let mut w = writer(dir.path(), seg_size);
+        w.write(0, &[0xCD; 5]).unwrap();
+        let name = w.current.as_ref().unwrap().name;
+        w.finalize_partial(&AtomicU64::new(0)).unwrap();
+        // Refill and fill the segment: the bare name now proves the whole range.
+        w.write(0, &[0xCD; 16]).unwrap();
+        assert!(dir.path().join(name.format()).exists());
+        assert!(!recovery_mark::path(dir.path()).exists());
     }
 
     #[test]

@@ -55,40 +55,6 @@ impl ControlConn {
         Ok(Self { client })
     }
 
-    /// The slot's `restart_lsn`, or `None` when the slot is absent OR its
-    /// `restart_lsn` is NULL (both mean: resume from the current WAL position).
-    pub(crate) async fn slot_restart_lsn(&self, slot: &str) -> Result<Option<u64>> {
-        let row = self
-            .client
-            .query_opt(
-                "SELECT restart_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
-                &[&slot],
-            )
-            .await
-            .context("query slot restart_lsn")?;
-        match row.and_then(|r| r.get::<_, Option<String>>(0)) {
-            Some(lsn) => Ok(Some(parse_pg_lsn(&lsn)?)),
-            None => Ok(None),
-        }
-    }
-
-    /// The primary's current WAL LSN — the initial resume point when the slot has
-    /// no `restart_lsn`. Recovery-safe: a server in recovery (a cascading standby)
-    /// would make `pg_current_wal_lsn()` error, so branch on `pg_is_in_recovery()`.
-    pub(crate) async fn current_wal_lsn(&self) -> Result<u64> {
-        let row = self
-            .client
-            .query_one(
-                "SELECT (CASE WHEN pg_is_in_recovery() \
-                 THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END)::text",
-                &[],
-            )
-            .await
-            .context("query current_wal_lsn")?;
-        let lsn: String = row.get(0);
-        parse_pg_lsn(&lsn).context("parse current_wal_lsn")
-    }
-
     /// Max acked `flush_lsn` across active peer sync standbys (application_name ≠
     /// `self_app`), or `None` when no such peer is streaming. A role lacking
     /// `pg_read_all_stats` reads the detail columns as NULL ⇒ peer unseen ⇒ the

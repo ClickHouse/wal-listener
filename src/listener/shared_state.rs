@@ -42,6 +42,8 @@ pub(crate) struct SharedState {
     /// A flag set if archival to the object store is requested. Set during the
     /// dr-tail upload, i.e. as a part of PG primary failover.
     pub archive_backlog_requested: AtomicBool,
+    /// End LSN of the primary's last archived segment.
+    pub archived_gate: AtomicU64,
 }
 
 impl Default for SharedState {
@@ -52,6 +54,7 @@ impl Default for SharedState {
             ack_ceiling: AtomicU64::new(u64::MAX),
             retarget: Mutex::new(None),
             archive_backlog_requested: AtomicBool::new(false),
+            archived_gate: AtomicU64::new(0),
         }
     }
 }

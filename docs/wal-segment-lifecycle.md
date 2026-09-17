@@ -25,7 +25,9 @@ stateDiagram-v2
 2. **Rotate → remove `.partial` suffix.** When the write crosses the segment boundary, `rotate()` does `sync_all` (data + metadata durable) then `rename("<seg>.partial", "<seg>")`.   
 3. **Finalize on connection break break → retained `.partial`.** A stream break or timeline switch calls
    `finalize_partial`: `sync_all` the in-progress file, keep it under `.partial`, and **raise
-   `fsyncd_lsn`** to its durable end so the reported frontier reflects everything on disk   
+   `fsyncd_lsn`** to its durable end so the reported frontier reflects everything on disk.
+   - It also stamps **`recovery.mark`** — `<segment> <lsn> <crc32c>`: position of the latest
+   fsynced LSN used for re-starting the replication or uploading tail wal in case of primary failover.
 4. **Terminal — one of:**
    - **Pruned** by the `DiskManager` sweep once the segment is durable in S3 — either the
    primary's `pg_stat_archiver.last_archived_wal` shows it archived, or we self-archived it

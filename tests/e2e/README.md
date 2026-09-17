@@ -47,6 +47,7 @@ can't leak into another file. First run is slow — it compiles the receiver + `
 - **`test_archive.py`** — S3 down → back-pressure (ACK pinned, then released); primary archiver stalled → receiver fallback-archives.
 - **`test_security.py`** — control-API mTLS: wrong-CN and missing certs refused; pinned `wal-listener-cp` accepted.
 - **`test_failover.py`** — failover → RPO=0 (own fresh stack): stop primary, promote standby, `/v1/connect` retarget, receiver resumes on the new timeline.
+- **`test_no_primary.py`** — primary down: the receiver restarts, binds :8444, recovers its frontier from its own retained segments, and still delivers DR-tail; cold start advertises `0/0`.
 
 CI runs the suite via `.github/workflows/e2e.yml`.
 

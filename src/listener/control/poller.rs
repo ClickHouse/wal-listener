@@ -7,8 +7,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::conn::ControlConn;
-use crate::listener::SharedState;
 use crate::listener::localstore::DiskManager;
+use crate::listener::{SharedState, WAL_SEGMENT_SIZE};
 use walrus::pg::replication::conn::PgConfig;
 
 /// How often the primary-poller snapshots the primary (sole-acker latency target)
@@ -28,22 +28,22 @@ const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// tick drives `sole_acker` (fast); dispatches archive_backlog_requested handling.
 /// Every `DISK_MANAGER_INTERVAL` it reads the archived-WAL
 /// gate and fires the disk-manager sweep, which does the retention work: prune, fall-
-/// back-archive a stalled backlog, and apply back-pressure. The caller hands over one
-/// already-connected [`ControlConn`], reused across ticks and rebuilt via `cfg` on
-/// error. Runs until the spawned task is aborted.
+/// back-archive a stalled backlog, and apply back-pressure.
+/// Keeps Control connection to the primary PG to keep track of peer replication and
+/// archival progress.
 pub(crate) async fn run(
     shared_state: Arc<SharedState>,
     cfg: PgConfig,
-    control: ControlConn,
     disk_manager: Arc<DiskManager>,
 ) {
+    let mut conn: Option<ControlConn> = None;
     let mut peer_state = PeerStateTracker::new(PEER_STALENESS_MS);
     let started = Instant::now();
     let mut tick = tokio::time::interval(POLL_INTERVAL);
     // Stay on the fixed POLL_INTERVAL grid: if a tick's work overruns (slow query
     // or a reconnect), skip the missed slot(s) rather than firing a catch-up burst.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut conn: Option<ControlConn> = Some(control);
+
     // Next scheduled disk-manager sweep, gated on wall-clock time rather than a tick
     // count so a skipped tick (MissedTickBehavior::Skip, under overrun) can't stretch
     // the disk manager cadence. `ZERO` ⇒ the first sweep runs on the first tick.
@@ -63,9 +63,7 @@ pub(crate) async fn run(
             disk_manager.sweep(None, true);
         }
 
-        // Reconnect if the previous tick dropped a broken connection. On failure we
-        // stay sole-acker and `continue`, leaving `conn` None — so the next tick
-        // re-enters here and retries. "Reconnect" is just "keep looping while None".
+        // Keeping the control connection alive
         if conn.is_none() {
             match bounded(
                 "poller connect",
@@ -124,6 +122,12 @@ pub(crate) async fn run(
             )
             .await
             {
+                if let Some(seg) = last_archived {
+                    shared_state.archived_gate.store(
+                        seg.start_lsn(WAL_SEGMENT_SIZE) + WAL_SEGMENT_SIZE,
+                        Ordering::Release,
+                    );
+                }
                 disk_manager.sweep(last_archived, false);
             }
         }
