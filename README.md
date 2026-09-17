@@ -16,23 +16,6 @@ WAL is uploaded in the following cases:
 
 See **[docs/README.md](docs/README.md)** for the components diagram, the `src/listener/` layout, and the design docs.
 
-### Starting without a primary
-
-Nothing on the startup path contacts the primary: the receiver binds the control API and answers
-`/v1/status` and `/v1/upload` from its own retained segments. That is exactly when the control
-plane asks — a receiver that cannot answer is read as "no frontier" and promoted past. Only the
-replication loop needs a primary, and it retries with backoff on its own.
-
-The frontier is never seeded from a resume point the primary hands out; that promises WAL we have
-not fsynced. On a graceful stop or a lost primary the writer stamps `recovery.mark` with the LSN
-it fsync'd through, the partial it came from, and a CRC over that partial's valid prefix — so a
-restart recovers the frontier exactly, and a mark the bytes on disk no longer back is rejected
-rather than trusted. With no usable mark (an unclean crash) the frontier rounds down to the last
-complete segment. A cold start advertises `0/0` and `/v1/upload` returns `409`, so a promote
-cannot be gated on WAL the receiver does not hold.
-
-Covered by `tests/e2e/test_no_primary.py`.
-
 ## Build & test
 
 ```sh
@@ -105,8 +88,3 @@ environment — there are no positional arguments. Run these steps:
   (SIGTERM) while it is the *sole* synchronous acker, so a k8s pod upgrade / eviction / node move
   drops the primary's only synchronous acker until the receiver rejoins. It should hold off
   graceful termination (or report not-ready) while in sole-acker mode.
-- **The control plane still promotes on an unconfirmable frontier** — the receiver half is fixed
-  (*Starting without a primary* above), but `PostgresWalListener#recovery_decision` falls back to a
-  cached `last_known_listener_lsn` when the live frontier is unreadable and plain-promotes when
-  that cache is not ahead of the candidate. **15 acked writes lost** on 1.42.1 (ubicloud
-  `doc/wal-listener-dev-e2e-findings.md` §28). The fix is control-plane-side.

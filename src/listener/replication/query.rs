@@ -61,10 +61,8 @@ impl SyncReplicationConn {
     }
 
     /// `IDENTIFY_SYSTEM` -> the server's current WAL position (`xlogpos`).
-    ///
-    /// Cold start only: a receiver holding nothing starts from wherever the primary
-    /// is now. Read over the replication connection the hot path already holds, so the
-    /// tokio-free receive thread never needs the async control connection.
+    /// Used for starting listener to make the decision whether to start streaming from it's last
+    /// position or jumo to the primary current position.
     pub(crate) fn current_wal_position(&mut self) -> Result<u64> {
         let rows = self.query_rows("IDENTIFY_SYSTEM")?;
         let pos = rows

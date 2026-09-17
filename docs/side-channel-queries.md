@@ -8,11 +8,6 @@ A **non-replication** async connection owned by the control loop runs the follow
 - **poll (~500ms)** — peer `flush_lsn` (`max(flush_lsn)` from `pg_stat_replication` over the other streaming quorum members) → **drives the sole-acker verdict.**
 - **slow tick (~30s)** — `last_archived_wal` (`pg_stat_archiver`) → the retention prune gate.
 
-There is deliberately **no startup query**: the resume point comes from the receiver's own retained
-segments, and the control loop opens its connection lazily on the first poll tick. A cold-started
-receiver — the one case with no position of its own — reads `xlogpos` from the `IDENTIFY_SYSTEM`
-the replication loop already issues, so even that stays behind the hot path's retry.
-
 
 ```mermaid
 flowchart TB

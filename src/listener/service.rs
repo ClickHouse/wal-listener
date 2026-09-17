@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 
-use super::localstore::{DiskFs, DiskManager};
+use super::localstore::{DiskFs, DiskManager, archive_mark};
 use super::replication::WalProcessor;
 use super::uploader::Uploader;
 use super::{SharedState, WAL_SEGMENT_SIZE, api, control};
@@ -25,10 +25,7 @@ pub(crate) async fn run(
     // Shared services.
     let shared_state = Arc::new(SharedState::default());
 
-    // 1. Initialize shared services. Nothing here touches the primary: the control
-    //    plane asks for our frontier precisely when the primary is gone, and a
-    //    receiver that cannot answer is read as "no frontier" and promoted past.
-    // WAL segment size is a fixed 16 MiB.
+    // 1. Initialize shared services.
     let seg_size = WAL_SEGMENT_SIZE;
     segment::set_wal_segment_size(seg_size);
 
@@ -56,17 +53,22 @@ pub(crate) async fn run(
     }
 
     // 3. Recover position, so upload API can unblock failover even in case of listener restart.
-    let recovered = disk
+    let recovery_lsn = disk
         .recover_position()
         .await
         .context("recover durable frontier from the retained WAL directory")?;
     shared_state
         .fsyncd_lsn
-        .store(recovered.unwrap_or(0), Ordering::Release);
+        .store(recovery_lsn.unwrap_or(0), Ordering::Release);
+    let archived_lsn = archive_mark::read(archive_dir, seg_size).await;
+    shared_state
+        .archived_gate
+        .store(archived_lsn.unwrap_or(0), Ordering::Release);
     tracing::info!(
         target = "wal_receive",
-        "sync-standby: wal_segment_size={seg_size} slot={slot_name} recovered frontier={}",
-        recovered.map_or("cold-start".to_string(), |l| format_pg_lsn(l).to_string()),
+        "sync-standby: wal_segment_size={seg_size} slot={slot_name} recovered frontier={} archived gate={}",
+        recovery_lsn.map_or("cold-start".to_string(), |l| format_pg_lsn(l).to_string()),
+        archived_lsn.map_or("unknown".to_string(), |l| format_pg_lsn(l).to_string()),
     );
 
     // 4. Control loop + control API: both start unconditionally and own their
@@ -89,7 +91,7 @@ pub(crate) async fn run(
             shared_state,
             shutdown,
         )
-        .run(recovered)
+        .run(recovery_lsn)
     })
     .await
     .context("join sync receiver thread")?;

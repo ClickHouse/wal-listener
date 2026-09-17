@@ -18,7 +18,7 @@ use walrus::pg;
 use walrus::pg::wal::segment::SegmentName;
 use walrus::storage::{DynStorage, PutIfAbsentOutcome};
 
-use super::localstore::{DiskFs, RetainedSeg, upload_mark};
+use super::localstore::{DiskFs, RetainedSeg, archive_mark, upload_mark};
 
 /// The dedicated DR-tail prefix under `WALG_S3_PREFIX`.
 const DR_TAIL_SUBDIR: &str = "dr-tail";
@@ -165,6 +165,7 @@ impl Uploader {
         let mut uploaded = 0usize;
         let mut skipped = 0usize;
         let mut failed = false;
+        let mut archived_gate = None;
         for seg in candidates {
             let key = self.object_key(&seg, None);
             let path = self.disk.segment_path(&seg);
@@ -191,6 +192,14 @@ impl Uploader {
                     seg.format()
                 );
             }
+            archived_gate = Some(seg);
+        }
+        // Candidates ascend, so the last success is the highest segment now durable in
+        // the main archive — what a restart reads before the poller has a live gate.
+        if let Some(seg) = archived_gate
+            && let Err(e) = archive_mark::write(self.disk.root(), &seg).await
+        {
+            tracing::warn!(target = "sync_replica", "record archived gate: {e:#}");
         }
         // `drained`: every candidate this pass could see is now durable in the shared
         // archive. A filled batch may have left more behind, and an error definitely did.
@@ -711,6 +720,21 @@ mod fallback_tests {
             up.upload_tail(0, 16 + 8).await.unwrap(),
             (1, 16 + 8),
             "a timeline-1 mark must not raise a timeline-2 gate"
+        );
+    }
+
+    #[tokio::test]
+    async fn archiving_records_the_gate_for_the_next_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1, 2, 3]);
+        assert_eq!(archive_mark::read(dir.path(), 16).await, None);
+
+        up.archive_completed_segments(None, 128).await.unwrap();
+
+        assert_eq!(
+            archive_mark::read(dir.path(), 16).await,
+            Some(4 * 16),
+            "the highest segment put into the main archive, as an end LSN"
         );
     }
 

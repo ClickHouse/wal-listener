@@ -1,11 +1,5 @@
 """The receiver must come up, serve its frontier, and deliver DR-tail with NO primary
 reachable.
-
-The listener half of a demonstrated durability bug (ubicloud
-`doc/wal-listener-dev-e2e-findings.md` §28 + §40, 15 acked writes lost): startup
-resolved the slot's resume LSN over a control connection *before* binding :8444, all
-unretried, so a receiver restarting into a dead primary crash-looped and never
-answered — and an unreachable frontier reads as "no frontier" to the control plane.
 """
 
 from __future__ import annotations

@@ -34,6 +34,35 @@ fn align(lsn: u64, seg_size: u64) -> u64 {
     lsn - (lsn % seg_size)
 }
 
+/// How far behind the primary the stream may resume before it skips forward instead of
+/// backfilling.
+const CATCHUP_CAP_SEGMENTS: u64 = 16;
+
+/// Where the stream resumes, and how much WAL the catch-up cap skipped to get there.
+fn stream_start_lsn(
+    recovery_lsn: Option<u64>,
+    fsyncd_lsn: u64,
+    archived_lsn: u64,
+    primary_lsn: Option<u64>,
+    seg_size: u64,
+) -> Option<(u64, u64)> {
+    let Some(resume) = recovery_lsn else {
+        return primary_lsn.map(|p| (align(p, seg_size), 0));
+    };
+    let floor = align(
+        resume.max(align(fsyncd_lsn, seg_size)).max(archived_lsn),
+        seg_size,
+    );
+    let cap = primary_lsn.map_or(0, |p| {
+        align(p.saturating_sub(CATCHUP_CAP_SEGMENTS * seg_size), seg_size)
+    });
+    Some(if cap > floor {
+        (cap, cap - floor)
+    } else {
+        (floor, 0)
+    })
+}
+
 /// Hot-path batch instrumentation: the recent (windowed) frames coalesced per
 /// fsync, logged every `BATCH_STATS_EVERY` fsyncs so ops can confirm the 2-acker
 /// window is coalescing (≈1.0 in sole-acker, several in 2-acker).
@@ -97,17 +126,15 @@ impl WalProcessor {
         }
     }
 
-    /// `resume` is the segment-aligned LSN recovered from our own retained WAL, or
-    /// `None` on a cold start — the one position only the primary can supply, so it is
-    /// resolved inside the session loop behind its backoff, never at process startup.
-    /// It positions the stream and nothing else; it must never reach `fsyncd_lsn`.
-    pub(crate) fn run(mut self, resume: Option<u64>) -> Result<()> {
-        let mut resume = resume.map(|r| align(r, self.seg_size));
+    /// `recovery_lsn` is last fsynced LSN as known from the local file system
+    /// at the recovery time.
+    pub(crate) fn run(mut self, recovery_lsn: Option<u64>) -> Result<()> {
+        let mut recovery_lsn = recovery_lsn.map(|r| align(r, self.seg_size));
         let mut writer = SyncSegmentWriter::new(
             1,
             self.archive_dir.clone(),
             self.seg_size,
-            resume.unwrap_or(0),
+            recovery_lsn.unwrap_or(0),
         )?;
 
         // Main receiver loop. Re-connect on disconnections or re-target
@@ -147,24 +174,39 @@ impl WalProcessor {
             // 3. Resolve where to stream from: our own durable position wins whenever
             //    we have one. Only a receiver holding nothing asks the primary, once —
             //    the answer is kept so a reconnect resumes from it, skipping nothing.
-            let frontier = self.shared_state.fsyncd_lsn.load(Ordering::Acquire);
-            let start = match resume {
-                Some(r) => r.max(align(frontier, self.seg_size)),
-                None => match conn.current_wal_position() {
-                    Ok(p) => align(p, self.seg_size),
-                    Err(e) => {
-                        tracing::warn!(
-                            target = "wal_receive",
-                            "cold start: read current WAL position from {}:{} failed: {e:#}; retrying",
-                            self.cfg.host,
-                            self.cfg.port
-                        );
-                        self.sleep_interruptible(RECONNECT_BACKOFF);
-                        continue 'session;
-                    }
-                },
+            let fsyncd_lsn = self.shared_state.fsyncd_lsn.load(Ordering::Acquire);
+            let archived_lsn = self.shared_state.archived_gate.load(Ordering::Acquire);
+            let primary_lsn = match conn.current_wal_position() {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!(
+                        target = "wal_receive",
+                        "read current WAL position from {}:{} failed: {e:#}",
+                        self.cfg.host,
+                        self.cfg.port
+                    );
+                    None
+                }
             };
-            resume = Some(start);
+            let Some((start, skipped)) = stream_start_lsn(
+                recovery_lsn,
+                fsyncd_lsn,
+                archived_lsn,
+                primary_lsn,
+                self.seg_size,
+            ) else {
+                self.sleep_interruptible(RECONNECT_BACKOFF);
+                continue 'session;
+            };
+            if skipped > 0 {
+                tracing::warn!(
+                    target = "wal_receive",
+                    "catch-up cap: skipping {skipped} bytes of un-archived WAL ({} -> {}) to stay within {CATCHUP_CAP_SEGMENTS} segments of the primary",
+                    format_pg_lsn(start - skipped),
+                    format_pg_lsn(start),
+                );
+            }
+            recovery_lsn = Some(start);
 
             // 4. Resolve the stream timeline covering that position
             let mut timeline = match conn.identify_timeline(start) {
@@ -395,6 +437,75 @@ impl WalProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SEG: u64 = 16;
+    const CAP: u64 = CATCHUP_CAP_SEGMENTS * SEG;
+
+    #[test]
+    fn stream_start_cold_start_uses_the_primary_tip() {
+        assert_eq!(
+            stream_start_lsn(None, 0, 0, Some(1000), SEG),
+            Some((992, 0))
+        );
+        assert_eq!(
+            stream_start_lsn(None, 0, 0, None, SEG),
+            None,
+            "a cold start has nothing of its own; without a tip it must retry"
+        );
+    }
+
+    #[test]
+    fn stream_start_never_refetches_below_the_archived_gate() {
+        // Local position 256, but the primary archived through 512: everything under
+        // the gate is in S3, so re-streaming it would hold it briefly and prune it.
+        assert_eq!(
+            stream_start_lsn(Some(256), 0, 512, Some(600), SEG),
+            Some((512, 0))
+        );
+        // ...and a gate behind us never drags the stream backwards.
+        assert_eq!(
+            stream_start_lsn(Some(512), 0, 256, Some(600), SEG),
+            Some((512, 0))
+        );
+    }
+
+    #[test]
+    fn stream_start_caps_how_far_behind_the_primary_it_resumes() {
+        // Holding nothing useful while the primary is at 4096: backfilling all of it
+        // would keep the receiver unable to ack current commits for the whole catch-up.
+        let (start, skipped) = stream_start_lsn(Some(0), 0, 0, Some(4096), SEG).unwrap();
+        assert_eq!(start, 4096 - CAP);
+        assert_eq!(
+            skipped,
+            4096 - CAP,
+            "the skipped range is reported, not silent"
+        );
+    }
+
+    #[test]
+    fn stream_start_cap_never_pulls_a_current_receiver_backwards() {
+        // Already at the tip: the cap floor is below us and must not apply.
+        assert_eq!(
+            stream_start_lsn(Some(4096), 0, 0, Some(4096), SEG),
+            Some((4096, 0))
+        );
+        // Within the cap window: backfill the remainder rather than skipping it.
+        assert_eq!(
+            stream_start_lsn(Some(4096 - SEG), 0, 0, Some(4096), SEG),
+            Some((4096 - SEG, 0))
+        );
+    }
+
+    #[test]
+    fn stream_start_falls_back_to_the_local_floor_without_a_tip() {
+        // The tip read failed: keep streaming from what we hold rather than stalling.
+        assert_eq!(stream_start_lsn(Some(512), 0, 0, None, SEG), Some((512, 0)));
+        // The fsync frontier still raises the floor, aligned down to its segment.
+        assert_eq!(
+            stream_start_lsn(Some(256), 600, 0, None, SEG),
+            Some((592, 0))
+        );
+    }
 
     /// A minimal processor for exercising `self`-only helpers like `status_lsns`;
     /// the connection params are dummies (nothing here connects).

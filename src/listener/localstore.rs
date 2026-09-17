@@ -15,6 +15,7 @@
 //! - [`recovery_mark`] — watermark file tracking the latest locally fsync'd LSN
 //! - [`upload_mark`] — watermark file tracking the latest S3 uploaded LSN
 
+pub(crate) mod archive_mark;
 pub(crate) mod disk_manager;
 pub(crate) mod fs;
 pub(crate) mod recovery_mark;
