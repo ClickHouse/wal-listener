@@ -88,3 +88,10 @@ environment — there are no positional arguments. Run these steps:
   (SIGTERM) while it is the *sole* synchronous acker, so a k8s pod upgrade / eviction / node move
   drops the primary's only synchronous acker until the receiver rejoins. It should hold off
   graceful termination (or report not-ready) while in sole-acker mode.
+- **Stale staging dir on pod reschedule** — the WAL staging dir is a `hostPath` keyed by tenant
+  (`<base>/<PostgresUbid>`), not by pod incarnation, so a receiver rescheduled onto a node it ran
+  on before inherits that dir and its marks. `recovery.mark` is CRC-validated, but a stale dir is
+  internally consistent so it passes and yields an old frontier; `upload.mark` is timeline-scoped;
+  `archive.mark` is unvalidated and seeds the resume floor, so a stale one reading high skips
+  un-archived WAL. Fix: record the primary's system identifier beside the marks and discard them
+  all on mismatch.
