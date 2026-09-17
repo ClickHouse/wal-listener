@@ -55,22 +55,18 @@ pub(crate) async fn run(
             .with_context(|| format!("register signal handler for {sig}"))?;
     }
 
-    // 3. Recover our own position from disk. We advertise what we durably hold, never
-    //    a resume point the primary hands out — that claims WAL we have not fsynced.
-    //    A cold start advertises 0/0: "no frontier", honest when we hold nothing.
-    let pos = disk
+    // 3. Recover position, so upload API can unblock failover even in case of listener restart.
+    let recovered = disk
         .recover_position()
         .await
         .context("recover durable frontier from the retained WAL directory")?;
     shared_state
         .fsyncd_lsn
-        .store(pos.frontier, Ordering::Release);
+        .store(recovered.unwrap_or(0), Ordering::Release);
     tracing::info!(
         target = "wal_receive",
-        "sync-standby: wal_segment_size={seg_size} slot={slot_name} recovered frontier={} resume={}",
-        format_pg_lsn(pos.frontier),
-        pos.resume
-            .map_or("cold-start".to_string(), |r| format_pg_lsn(r).to_string()),
+        "sync-standby: wal_segment_size={seg_size} slot={slot_name} recovered frontier={}",
+        recovered.map_or("cold-start".to_string(), |l| format_pg_lsn(l).to_string()),
     );
 
     // 4. Control loop + control API: both start unconditionally and own their
@@ -93,7 +89,7 @@ pub(crate) async fn run(
             shared_state,
             shutdown,
         )
-        .run(pos.resume)
+        .run(recovered)
     })
     .await
     .context("join sync receiver thread")?;

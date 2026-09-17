@@ -465,6 +465,8 @@ mod tests {
         std::fs::write(dir.path().join(format!("{partial}.partial")), b"x").unwrap();
         std::fs::write(dir.path().join("00000001.history"), b"x").unwrap();
         std::fs::write(dir.path().join("garbage.txt"), b"x").unwrap();
+        // The recovery watermark is sidecar metadata, never an uploadable segment
+        std::fs::write(dir.path().join("recovery.mark"), b"x").unwrap();
 
         let mut got = DiskFs::new(dir.path().to_path_buf(), SEG)
             .list_retained()

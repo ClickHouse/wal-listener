@@ -12,9 +12,12 @@
 //!   builds one [`DiskFs`] and shares it with the [`disk_manager`] and the uploader.
 //! - [`disk_manager`] — retention accounting, cleanup, and back-pressure, driven off
 //!   the controller poller; all its fs access goes through [`DiskFs`].
+//! - [`recovery_mark`] — watermark file tracking the latest locally fsync'd LSN
+//! - [`upload_mark`] — watermark file tracking the latest S3 uploaded LSN
 
 pub(crate) mod disk_manager;
 pub(crate) mod fs;
+pub(crate) mod recovery_mark;
 pub(crate) mod segment_writer;
 
 pub(crate) use disk_manager::DiskManager;

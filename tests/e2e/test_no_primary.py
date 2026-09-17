@@ -36,6 +36,20 @@ def _status(control):
         return None
 
 
+def _settled_status(control, quiet=6, timeout=90):
+    """The frontier once it stops moving. Losing the primary makes the receiver
+    finalize its in-flight partial, which raises it one last time."""
+    last, stable_since, deadline = _status(control), time.time(), time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(1)
+        now = _status(control)
+        if now != last:
+            last, stable_since = now, time.time()
+        elif time.time() - stable_since >= quiet:
+            break
+    return last
+
+
 def _restore(stack):
     stack.start("primary")
     assert stack.wait_streaming({"standby", "receiver"}, timeout=180), (
@@ -52,11 +66,9 @@ def test_receiver_restarts_and_serves_dr_tail_with_the_primary_down(
     _churn(primary, "churn_noprimary")
     try:
         stack.stop("primary")
-        # Sample the frontier only once no more WAL can arrive, so the post-restart
-        # comparison is deterministic — a frontier read while the primary is still
-        # writing keeps advancing and the "must not exceed" check becomes a race.
-        time.sleep(3)
-        before = _status(control)
+        # Sample only once the frontier has settled: it keeps advancing while WAL is
+        # still arriving, and finalize_partial raises it once more on the disconnect.
+        before = _settled_status(control)
         assert before is not None and lsn_to_int(before) > 0, (
             f"no frontier held before the restart: {before}"
         )
@@ -84,12 +96,12 @@ def test_receiver_restarts_and_serves_dr_tail_with_the_primary_down(
         )
         assert _status(control) is not None, "control API dropped after settling"
 
-        # 3. The frontier comes from our own retained WAL. It may round DOWN to the
-        #    last complete segment, but must never round up nor collapse to zero
-        #    while we still hold segments.
+        # 3. The frontier is recovered from our own disk, exactly. Losing the primary
+        #    stamped `recovery.mark`, so the in-flight partial's fsync'd LSN survives
+        #    the restart instead of rounding down to the segment boundary.
         after = _status(control)
-        assert 0 < lsn_to_int(after) <= lsn_to_int(before), (
-            f"recovered frontier {after} is not a truthful subset of {before}"
+        assert after == before, (
+            f"recovered frontier {after} does not match the frontier held at {before}"
         )
 
         # 4. DR-tail delivery still works with no primary.

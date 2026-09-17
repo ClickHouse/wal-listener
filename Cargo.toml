@@ -46,6 +46,10 @@ http-body-util = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
+# CRC-32C (hardware-accelerated) for the durable-frontier watermark: it binds the
+# recorded LSN to the partial's bytes, so a stale mark cannot over-claim. Already in
+# the tree via wal-rus, and the same polynomial Postgres uses for WAL records.
+crc32c = "0.6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 clap = { version = "4", features = ["derive", "env"] }

@@ -24,9 +24,12 @@ plane asks — a receiver that cannot answer is read as "no frontier" and promot
 replication loop needs a primary, and it retries with backoff on its own.
 
 The frontier is never seeded from a resume point the primary hands out; that promises WAL we have
-not fsynced. Only complete segments count, so it rounds down to the last segment boundary and can
-regress across a restart. A cold start advertises `0/0` and `/v1/upload` returns `409`, so a
-promote cannot be gated on WAL the receiver does not hold.
+not fsynced. On a graceful stop or a lost primary the writer stamps `recovery.mark` with the LSN
+it fsync'd through, the partial it came from, and a CRC over that partial's valid prefix — so a
+restart recovers the frontier exactly, and a mark the bytes on disk no longer back is rejected
+rather than trusted. With no usable mark (an unclean crash) the frontier rounds down to the last
+complete segment. A cold start advertises `0/0` and `/v1/upload` returns `409`, so a promote
+cannot be gated on WAL the receiver does not hold.
 
 Covered by `tests/e2e/test_no_primary.py`.
 
