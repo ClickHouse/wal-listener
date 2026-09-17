@@ -27,6 +27,22 @@ def _churn(primary, table):
     )
 
 
+def _wait_allowed(admin, primary, timeout):
+    """Wait for a movable verdict, writing throughout.
+
+    The writes are not incidental: crediting a standby back to non-sole-acker needs its
+    flush LSN to ADVANCE on consecutive polls, so on a silent cluster a receiver that
+    ever saw "no peer" stays sole-acker indefinitely. See the PR notes.
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        _churn(primary, "churn_disruption")
+        if (_verdict(admin) or {}).get("allowed"):
+            return True
+        time.sleep(0.3)
+    return False
+
+
 def _verdict(admin):
     """The parsed verdict, or None while the admin API is unreachable."""
     try:
@@ -39,8 +55,9 @@ def _verdict(admin):
 def test_receiver_permits_a_move_only_when_a_peer_covers_the_quorum(stack, primary, admin):
     """The headline gate: with the standby acking, the receiver is expendable; kill the
     standby and it must veto its own removal within the poller's detection window."""
+    primary.execute("CREATE TABLE IF NOT EXISTS churn_disruption (i int, pad text)")
     try:
-        assert wait(lambda: (_verdict(admin) or {}).get("allowed"), timeout=90), (
+        assert _wait_allowed(admin, primary, timeout=120), (
             f"healthy stack never became movable: {_verdict(admin)}"
         )
 
@@ -60,11 +77,11 @@ def test_a_returned_standby_must_hold_before_the_receiver_is_movable(stack, prim
     """The AZ-move case: ubicloud provisions the standby and immediately wants the pod
     moved. The receiver must not consent the instant the peer reappears — it reports the
     remaining window so the caller can requeue precisely instead of polling blindly."""
+    primary.execute("CREATE TABLE IF NOT EXISTS churn_disruption (i int, pad text)")
     try:
         stack.stop("standby")
         assert wait(lambda: not (_verdict(admin) or {"allowed": True})["allowed"], timeout=60)
 
-        primary.execute("CREATE TABLE IF NOT EXISTS churn_disruption (i int, pad text)")
         stack.start("standby")
         assert stack.wait_streaming({"standby", "receiver"}, timeout=180)
 
