@@ -40,6 +40,10 @@ impl DiskFs {
         self.seg_size
     }
 
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Absolute path of a completed (bare) segment.
     pub(crate) fn segment_path(&self, name: &SegmentName) -> PathBuf {
         self.root.join(name.format())

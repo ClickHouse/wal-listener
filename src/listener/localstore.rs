@@ -19,6 +19,7 @@ pub(crate) mod disk_manager;
 pub(crate) mod fs;
 pub(crate) mod recovery_mark;
 pub(crate) mod segment_writer;
+pub(crate) mod upload_mark;
 
 pub(crate) use disk_manager::DiskManager;
 pub(crate) use fs::{DiskFs, RetainedSeg};

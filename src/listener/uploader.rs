@@ -18,7 +18,7 @@ use walrus::pg;
 use walrus::pg::wal::segment::SegmentName;
 use walrus::storage::{DynStorage, PutIfAbsentOutcome};
 
-use super::localstore::{DiskFs, RetainedSeg};
+use super::localstore::{DiskFs, RetainedSeg, upload_mark};
 
 /// The dedicated DR-tail prefix under `WALG_S3_PREFIX`.
 const DR_TAIL_SUBDIR: &str = "dr-tail";
@@ -57,42 +57,42 @@ impl Uploader {
     }
 
     /// DR-tail lane: upload the retained tail in `(from_lsn, to_lsn]` and return
-    /// `(objects_written, durable_contiguous_gate)`. The gate is 0 when nothing
-    /// durable can be offered (no retained segment covers `to_lsn`, or a gap at
-    /// the candidate's replay start `from_lsn`).
+    /// `(objects_written, durable_contiguous_gate)`. `from_lsn` is an optional hint
+    /// (0 = none); `upload.mark` records what previous calls already delivered, so a
+    /// retry resumes above it and the gate never regresses.
     pub(crate) async fn upload_tail(&self, from_lsn: u64, to_lsn: u64) -> Result<(usize, u64)> {
         let all = self
             .disk
             .list_retained()
             .await
             .context("list retained segments")?;
-        if all.is_empty() {
-            return Ok((0, 0));
-        }
+        let delivered = upload_mark::read(self.disk.root()).await;
 
-        // The gate lives on the in-flight segment's timeline. Restrict the walk to
-        // THAT timeline: a candidate promoting on the new timeline replays it
-        // contiguously, and mixing old-timeline partials (from a prior failover)
-        // would fabricate a false gap or let a stale segment masquerade. (An LSN
-        // carries no timeline, so it's resolved via the retained segment covering it.)
-        let Some(gate_timeline) = timeline_from_lsn(&all, to_lsn, self.seg_size) else {
+        // Restrict to to_lsn's timeline
+        let Some(gate_timeline) = timeline_from_lsn(&all, to_lsn, self.seg_size)
+            .or_else(|| delivered.map(|(seg, _)| seg.timeline))
+        else {
             tracing::warn!(
                 target = "sync_replica_api",
                 "dr-tail: no retained segment contains gate {to_lsn:#x}; reporting empty gate"
             );
             return Ok((0, 0));
         };
+        let resumed = delivered
+            .filter(|(seg, _)| seg.timeline == gate_timeline)
+            .map_or(0, |(_, lsn)| lsn);
 
         let on_timeline: Vec<RetainedSeg> = all
             .into_iter()
             .filter(|s| s.name.timeline == gate_timeline)
             .collect();
 
-        // The contiguous run to upload, anchored at `from_lsn` (the candidate's
-        // replay start — it already has `[0, from)` from S3).
-        let run = Self::build_durable_sequence(&on_timeline, from_lsn, to_lsn, self.seg_size);
+        // The contiguous run to upload, anchored at whichever is higher: what a
+        // previous call already delivered, or the candidate's replay-start hint.
+        let anchor = from_lsn.max(resumed - resumed % self.seg_size);
+        let run = Self::build_durable_sequence(&on_timeline, anchor, to_lsn, self.seg_size);
         let mut uploaded_cnt = 0usize;
-        let mut durable_ceiling = 0u64;
+        let mut durable_ceiling = resumed;
         for segment in &run {
             let key = self.object_key(&segment.name, Some(DR_TAIL_SUBDIR));
             // Last-write-wins: the tail may be re-pushed as the frontier advances.
@@ -110,10 +110,18 @@ impl Uploader {
                 break;
             }
             uploaded_cnt += 1;
-            // Raise the durable gate to this segment's end; the final `.min(to_lsn)`
-            // below trims the in-flight (partial) gate segment back to the requested
-            // frontier, so the per-segment value needs no special-casing here.
-            durable_ceiling = segment.name.start_lsn(self.seg_size) + self.seg_size;
+            // Raise and record S3 uploaded LSN to the end of uploaded segment.
+            durable_ceiling =
+                (segment.name.start_lsn(self.seg_size) + self.seg_size).max(durable_ceiling);
+            if let Err(e) =
+                upload_mark::write(self.disk.root(), &segment.name, durable_ceiling.min(to_lsn))
+                    .await
+            {
+                tracing::warn!(
+                    target = "sync_replica_api",
+                    "dr-tail: record upload mark: {e:#}"
+                );
+            }
         }
         // Never report more than asked; 0 (nothing durable) stays 0.
         let durable_ceiling = durable_ceiling.min(to_lsn);
@@ -645,6 +653,65 @@ mod fallback_tests {
         );
         // Nothing was marked durable, so the next sweep retries the whole backlog.
         assert!(up2.disk.list_archived().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_tail_resumes_above_the_mark_and_re_puts_the_grown_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1, 2]);
+        assert_eq!(
+            up.upload_tail(0, 2 * 16 + 8).await.unwrap(),
+            (2, 2 * 16 + 8)
+        );
+
+        for n in [3u32, 4] {
+            std::fs::write(dir.path().join(seg(n).format()), vec![0u8; 16]).unwrap();
+        }
+
+        assert_eq!(
+            up.upload_tail(0, 4 * 16 + 8).await.unwrap(),
+            (3, 4 * 16 + 8),
+            "re-put the gate segment that has since grown, skip everything below it"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_tail_reports_the_delivered_gate_when_the_segment_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1, 2, 3]);
+        let gate = 3 * 16 + 8;
+        assert_eq!(up.upload_tail(0, gate).await.unwrap(), (3, gate));
+
+        for n in [1u32, 2, 3] {
+            std::fs::remove_file(dir.path().join(seg(n).format())).unwrap();
+        }
+
+        assert_eq!(
+            up.upload_tail(0, gate).await.unwrap(),
+            (0, gate),
+            "the objects are in S3; losing the local copies must not collapse the gate"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_tail_ignores_a_mark_from_another_timeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[]);
+        let newer = SegmentName {
+            timeline: 2,
+            log_id: 0,
+            seg_no: 1,
+        };
+        std::fs::write(dir.path().join(newer.format()), vec![0u8; 16]).unwrap();
+        upload_mark::write(dir.path(), &seg(9), 9 * 16)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            up.upload_tail(0, 16 + 8).await.unwrap(),
+            (1, 16 + 8),
+            "a timeline-1 mark must not raise a timeline-2 gate"
+        );
     }
 
     /// `.done` short-circuits before any PUT, so a re-armed sweep is free.
