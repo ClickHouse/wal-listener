@@ -137,8 +137,6 @@ impl SyncSegmentWriter {
         let dst = self.archive_dir.join(name.format());
         std::fs::rename(&path, &dst)
             .with_context(|| format!("rename {} -> {}", path.display(), dst.display()))?;
-        // The bare name now proves the whole segment; any mark under it is stale.
-        recovery_mark::clear(&self.archive_dir);
         tracing::info!(
             target = "wal_receive",
             "segment {} complete, retained",
@@ -371,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn rotating_to_a_complete_segment_clears_the_watermark() {
+    fn refilling_a_segment_to_completion_leaves_no_watermark() {
         let dir = tempfile::tempdir().unwrap();
         let seg_size = 16u64;
         let mut w = writer(dir.path(), seg_size);
