@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::conn::ControlConn;
 use crate::listener::localstore::DiskManager;
-use crate::listener::{SharedState, WAL_SEGMENT_SIZE};
+use crate::listener::{SharedState, WAL_SEGMENT_SIZE, now_ms};
 use walrus::pg::replication::conn::PgConfig;
 
 /// How often the primary-poller snapshots the primary (sole-acker latency target)
@@ -102,7 +102,7 @@ pub(crate) async fn run(
         };
         let frontier = shared_state.fsyncd_lsn.load(Ordering::Acquire);
         let sole = peer_state.check_sole_acker(peer, frontier, now_ms);
-        let prev = shared_state.sole_acker.swap(sole, Ordering::Relaxed);
+        let prev = set_sole_acker(&shared_state, sole);
         if prev != sole {
             tracing::info!(
                 target = "sync_replica",
@@ -136,7 +136,25 @@ pub(crate) async fn run(
 
 /// On any poll error, assume sole acker — the safe side (per-frame fsync).
 fn fail_safe(shared_state: &SharedState) {
-    shared_state.sole_acker.store(true, Ordering::Relaxed);
+    set_sole_acker(shared_state, true);
+}
+
+/// Publish `sole_acker`, stamping the change moment so the disruption gate can
+/// require the value to have held for a while before it permits a move.
+///
+/// The first poll stamps too, even when it agrees with the startup default: credit-back
+/// only fires when the peer's LSN *advances*, so on an idle cluster the value may never
+/// change, and an unstamped `0` reads as "never observed" — which would block a move
+/// forever.
+fn set_sole_acker(shared_state: &SharedState, sole: bool) -> bool {
+    let prev = shared_state.sole_acker.swap(sole, Ordering::Relaxed);
+    let first = shared_state.sole_acker_since_ms.load(Ordering::Acquire) == 0;
+    if prev != sole || first {
+        shared_state
+            .sole_acker_since_ms
+            .store(now_ms(), Ordering::Release);
+    }
+    prev
 }
 
 /// Bound control loop awaits. Logs and reports `None` on either failure or timeout —

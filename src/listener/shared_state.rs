@@ -7,6 +7,16 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::time::Instant;
+
+/// Process start, the origin for every `*_ms` stamp in [`SharedState`]. Monotonic, so
+/// the ages the disruption gate computes cannot be skewed by a wall-clock jump.
+static STARTED: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
+/// Milliseconds since process start.
+pub(crate) fn now_ms() -> u64 {
+    STARTED.elapsed().as_millis() as u64
+}
 
 /// PostgreSQL's WAL segment size. Hardcoded rather than queried: we only support
 /// PG17+ managed clusters, which are always `initdb`'d with the 16 MiB default
@@ -44,6 +54,26 @@ pub(crate) struct SharedState {
     pub archive_backlog_requested: AtomicBool,
     /// End LSN of the primary's last archived segment.
     pub archived_gate: AtomicU64,
+    /// Whether the replication stream is connected to a primary. WRITER: hot path
+    /// (session start/end). READER: disruption gate.
+    pub primary_connected: AtomicBool,
+    /// [`now_ms`] when `primary_connected` last changed, either direction; `0` = never
+    /// observed. WRITER: hot path. READER: disruption gate.
+    pub primary_connected_since_ms: AtomicU64,
+    /// [`now_ms`] when `sole_acker` last changed, either direction; `0` = never
+    /// observed, which the disruption gate treats as unsafe. WRITER: control loop
+    /// (poller). READER: disruption gate.
+    pub sole_acker_since_ms: AtomicU64,
+    /// [`now_ms`] of the hot path's last loop iteration -- the liveness heartbeat. The
+    /// disruption gate answers from the tokio runtime, which stays responsive when the
+    /// tokio-free receive thread wedges, so a stale stamp is the only way to catch it.
+    /// WRITER: hot path. READER: disruption gate.
+    pub replication_alive_ms: AtomicU64,
+    /// End LSN of the highest segment THIS receiver put into the main archive; `0`
+    /// until it fallback-archives anything. Complements `archived_gate`, which tracks
+    /// only the primary's archiver and freezes when the primary is gone.
+    /// WRITER: uploader. READER: disruption gate.
+    pub self_archived_lsn: AtomicU64,
 }
 
 impl Default for SharedState {
@@ -55,6 +85,11 @@ impl Default for SharedState {
             retarget: Mutex::new(None),
             archive_backlog_requested: AtomicBool::new(false),
             archived_gate: AtomicU64::new(0),
+            primary_connected: AtomicBool::new(false),
+            primary_connected_since_ms: AtomicU64::new(0),
+            sole_acker_since_ms: AtomicU64::new(0),
+            replication_alive_ms: AtomicU64::new(0),
+            self_archived_lsn: AtomicU64::new(0),
         }
     }
 }

@@ -29,6 +29,8 @@ pub(crate) struct ArchiveOutcome {
     pub uploaded: usize,
     pub skipped: usize,
     pub drained: bool,
+    /// Highest segment this pass made durable in the main archive, if any.
+    pub gate: Option<SegmentName>,
 }
 
 /// How a segment object is written: `Overwrite` (DR-tail, last-write-wins) vs
@@ -205,6 +207,7 @@ impl Uploader {
         // archive. A filled batch may have left more behind, and an error definitely did.
         let drained = !failed && uploaded + skipped < max_segments;
         Ok(ArchiveOutcome {
+            gate: archived_gate,
             uploaded,
             skipped,
             drained,

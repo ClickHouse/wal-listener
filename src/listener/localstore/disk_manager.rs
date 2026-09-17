@@ -174,6 +174,12 @@ impl DiskManager {
                         outcome.skipped
                     );
                     drained = outcome.drained;
+                    if let Some(seg) = outcome.gate {
+                        self.shared_state.self_archived_lsn.fetch_max(
+                            seg.start_lsn(self.disk.seg_size()) + self.disk.seg_size(),
+                            Ordering::Release,
+                        );
+                    }
                     // 3. Prune what we just made durable.
                     self.prune_durable(last_archived).await?
                 }
