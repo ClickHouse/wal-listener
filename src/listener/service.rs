@@ -2,16 +2,16 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 
-use super::control::ControlConn;
 use super::localstore::{DiskFs, DiskManager};
 use super::replication::WalProcessor;
 use super::uploader::Uploader;
 use super::{SharedState, WAL_SEGMENT_SIZE, api, control};
 use walrus::config::Settings as WalrusSettings;
+use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::conn::PgConfig;
 use walrus::pg::wal::segment;
 
@@ -25,10 +25,9 @@ pub(crate) async fn run(
     // Shared services.
     let shared_state = Arc::new(SharedState::default());
 
-    // 1. Initialize shared services
-    let control = ControlConn::connect(&pg_config)
-        .await
-        .context("open control connection")?;
+    // 1. Initialize shared services. Nothing here touches the primary: the control
+    //    plane asks for our frontier precisely when the primary is gone, and a
+    //    receiver that cannot answer is read as "no frontier" and promoted past.
     // WAL segment size is a fixed 16 MiB.
     let seg_size = WAL_SEGMENT_SIZE;
     segment::set_wal_segment_size(seg_size);
@@ -44,7 +43,7 @@ pub(crate) async fn run(
     ));
     let disk_manager = Arc::new(DiskManager::new(
         shared_state.clone(),
-        disk,
+        disk.clone(),
         uploader.clone(),
         max_retained_bytes,
     ));
@@ -56,27 +55,34 @@ pub(crate) async fn run(
             .with_context(|| format!("register signal handler for {sig}"))?;
     }
 
-    // 3. Load replication slot initial state
-    let initial_start_lsn = match control.slot_restart_lsn(&slot_name).await? {
-        Some(lsn) => lsn,
-        None => control.current_wal_lsn().await?,
-    };
+    // 3. Recover our own position from disk. We advertise what we durably hold, never
+    //    a resume point the primary hands out — that claims WAL we have not fsynced.
+    //    A cold start advertises 0/0: "no frontier", honest when we hold nothing.
+    let pos = disk
+        .recover_position()
+        .await
+        .context("recover durable frontier from the retained WAL directory")?;
+    shared_state
+        .fsyncd_lsn
+        .store(pos.frontier, Ordering::Release);
     tracing::info!(
         target = "wal_receive",
-        "sync-standby: wal_segment_size={seg_size} slot={slot_name} start_lsn={}",
-        walrus::pg::backup::format_pg_lsn(initial_start_lsn),
+        "sync-standby: wal_segment_size={seg_size} slot={slot_name} recovered frontier={} resume={}",
+        format_pg_lsn(pos.frontier),
+        pos.resume
+            .map_or("cold-start".to_string(), |r| format_pg_lsn(r).to_string()),
     );
 
-    // 4. Start control loop
+    // 4. Control loop + control API: both start unconditionally and own their
+    //    retries; the poller connects on its first tick.
     let ctrl_loop = tokio::spawn(control::run(
         shared_state.clone(),
         pg_config.clone(),
-        control,
         disk_manager,
     ));
     let api = tokio::spawn(api::serve_api(shared_state.clone(), Some(uploader)));
 
-    // 5. Start replication loop
+    // 5. Replication loop — the only part that needs a primary; it retries itself.
     let archive = archive_dir.to_path_buf();
     let recv = tokio::task::spawn_blocking(move || {
         WalProcessor::new(
@@ -87,7 +93,7 @@ pub(crate) async fn run(
             shared_state,
             shutdown,
         )
-        .run(initial_start_lsn)
+        .run(pos.resume)
     })
     .await
     .context("join sync receiver thread")?;

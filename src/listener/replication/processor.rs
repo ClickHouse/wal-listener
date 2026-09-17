@@ -97,12 +97,18 @@ impl WalProcessor {
         }
     }
 
-    pub(crate) fn run(mut self, initial_start_lsn: u64) -> Result<()> {
-        // Resume point, aligned down to its segment boundary.
-        let start = align(initial_start_lsn, self.seg_size);
-        self.shared_state.fsyncd_lsn.store(start, Ordering::Release);
-
-        let mut writer = SyncSegmentWriter::new(1, self.archive_dir.clone(), self.seg_size, start)?;
+    /// `resume` is the segment-aligned LSN recovered from our own retained WAL, or
+    /// `None` on a cold start — the one position only the primary can supply, so it is
+    /// resolved inside the session loop behind its backoff, never at process startup.
+    /// It positions the stream and nothing else; it must never reach `fsyncd_lsn`.
+    pub(crate) fn run(mut self, resume: Option<u64>) -> Result<()> {
+        let mut resume = resume.map(|r| align(r, self.seg_size));
+        let mut writer = SyncSegmentWriter::new(
+            1,
+            self.archive_dir.clone(),
+            self.seg_size,
+            resume.unwrap_or(0),
+        )?;
 
         // Main receiver loop. Re-connect on disconnections or re-target
         // and invoke the a single session loop
@@ -138,9 +144,30 @@ impl WalProcessor {
                 }
             };
 
-            // 3. Resolve the stream timeline for our resume frontier
+            // 3. Resolve where to stream from: our own durable position wins whenever
+            //    we have one. Only a receiver holding nothing asks the primary, once —
+            //    the answer is kept so a reconnect resumes from it, skipping nothing.
             let frontier = self.shared_state.fsyncd_lsn.load(Ordering::Acquire);
-            let mut timeline = match conn.identify_timeline(frontier) {
+            let start = match resume {
+                Some(r) => r.max(align(frontier, self.seg_size)),
+                None => match conn.current_wal_position() {
+                    Ok(p) => align(p, self.seg_size),
+                    Err(e) => {
+                        tracing::warn!(
+                            target = "wal_receive",
+                            "cold start: read current WAL position from {}:{} failed: {e:#}; retrying",
+                            self.cfg.host,
+                            self.cfg.port
+                        );
+                        self.sleep_interruptible(RECONNECT_BACKOFF);
+                        continue 'session;
+                    }
+                },
+            };
+            resume = Some(start);
+
+            // 4. Resolve the stream timeline covering that position
+            let mut timeline = match conn.identify_timeline(start) {
                 Ok(t) => t,
                 Err(e) => {
                     tracing::warn!(
@@ -154,8 +181,8 @@ impl WalProcessor {
                 }
             };
 
-            // 4. Re-point the writer to the new timeline
-            let mut next_start = align(frontier, self.seg_size);
+            // 5. Re-point the writer to the new timeline
+            let mut next_start = start;
             writer.reset_for_timeline(timeline, next_start);
             tracing::info!(
                 target = "wal_receive",
@@ -165,7 +192,7 @@ impl WalProcessor {
                 format_pg_lsn(next_start),
             );
 
-            // 5. Stream until the session ends, then loop to reconnect.
+            // 6. Stream until the session ends, then loop to reconnect.
             match self.run_session(&mut conn, &mut writer, &mut timeline, &mut next_start) {
                 Ok(SessionEnd::Shutdown) => break 'session,
                 Ok(SessionEnd::Retarget) => {
@@ -177,7 +204,7 @@ impl WalProcessor {
                 ),
             }
 
-            // 6. Retain the in-flight partial.
+            // 7. Retain the in-flight partial.
             writer.finalize_partial(&self.shared_state.fsyncd_lsn)?;
         }
 

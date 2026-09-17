@@ -5,9 +5,13 @@ Replication loop opens a connection **replication mode**, runs commands: `IDENTI
 
 A **non-replication** async connection owned by the control loop runs the following:
 
-- **startup (once)** — slot restart_lsn from `pg_replication_slots`, falling back to the primary's current WAL LSN (`pg_current_wal_lsn()`, or `pg_last_wal_replay_lsn()` in recovery) → **the receiver's initial resume point**.
 - **poll (~500ms)** — peer `flush_lsn` (`max(flush_lsn)` from `pg_stat_replication` over the other streaming quorum members) → **drives the sole-acker verdict.**
 - **slow tick (~30s)** — `last_archived_wal` (`pg_stat_archiver`) → the retention prune gate.
+
+There is deliberately **no startup query**: the resume point comes from the receiver's own retained
+segments, and the control loop opens its connection lazily on the first poll tick. A cold-started
+receiver — the one case with no position of its own — reads `xlogpos` from the `IDENTIFY_SYSTEM`
+the replication loop already issues, so even that stays behind the hot path's retry.
 
 
 ```mermaid
@@ -16,11 +20,11 @@ flowchart TB
         RC["SyncReplicationConn<br/>(START_REPLICATION stream — no SQL)"]
     end
     subgraph ctl["Async control loop"]
-        CC["ControlConn (async tokio-postgres)<br/>opened once at startup, reused by the poller"]
+        CC["ControlConn (async tokio-postgres)<br/>opened lazily on the first poll tick, reused"]
     end
     PG[("primary")]
 
     RC -->|"IDENTIFY_SYSTEM · TIMELINE_HISTORY ·<br/>CREATE_REPLICATION_SLOT · START_REPLICATION"| PG
-    CC -->|"startup: slot restart_lsn (+ current WAL LSN)<br/>poll 500ms: peer flush_lsn → sole_acker<br/>slow ~30s: last_archived_wal → prune gate"| PG
+    CC -->|"poll 500ms: peer flush_lsn → sole_acker<br/>slow ~30s: last_archived_wal → prune gate"| PG
 ```
 
