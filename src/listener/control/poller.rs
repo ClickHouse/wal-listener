@@ -207,6 +207,19 @@ impl PeerStateTracker {
             self.last_peer_lsn = None;
             return self.sole;
         };
+        // A peer at or past our durable frontier is covering the quorum by definition.
+        if lsn >= frontier {
+            self.sole = false;
+            self.good_polls = 0;
+            // Only mark peer LSN moving if it actually moved
+            if self.last_peer_lsn.is_none_or(|p| lsn > p) {
+                self.last_peer_lsn = Some(lsn);
+                self.peer_moved_at_ms = now_ms;
+                self.frontier_at_peer_move = frontier;
+            }
+            return self.sole;
+        }
+
         let advanced = self.last_peer_lsn.is_none_or(|p| lsn > p);
         if advanced {
             self.last_peer_lsn = Some(lsn);
@@ -280,8 +293,63 @@ mod tests {
     fn returned_peer_is_lazily_credited_back() {
         let mut pl = PeerStateTracker::new(1500);
         assert!(pl.check_sole_acker(None, 100, 0)); // sole
-        assert!(pl.check_sole_acker(Some(100), 100, 500)); // good 1, still sole
-        assert!(pl.check_sole_acker(Some(200), 200, 1000)); // good 2, still sole
-        assert!(!pl.check_sole_acker(Some(300), 300, 1500)); // good 3 ⇒ credited
+        assert!(!pl.check_sole_acker(Some(100), 100, 500)); // parity ⇒ credited at once
+        // and it stays credited while the pair sits idle at the same LSN
+        assert!(!pl.check_sole_acker(Some(100), 100, 5000));
+        assert!(!pl.check_sole_acker(Some(100), 100, 50_000));
+    }
+
+    /// A peer that dies during an idle period is indistinguishable from a healthy one
+    /// while no WAL arrives -- both sit at the LSN we are sitting at. If parity
+    /// refreshed the liveness stamps, the demotion clock would restart on every idle
+    /// tick and the first writes after the idle period would stall for a further full
+    /// staleness window before we noticed. Demotion is the bounded-latency direction,
+    /// so the clock must keep running through the idle.
+    #[test]
+    fn parity_while_idle_does_not_restart_the_demotion_clock() {
+        let mut pl = PeerStateTracker::new(1500);
+        // Peer moves once, then the pair sits idle at the same LSN for a long time.
+        assert!(!pl.check_sole_acker(Some(100), 100, 0));
+        for t in [500, 1000, 5000, 20_000, 60_000] {
+            assert!(
+                !pl.check_sole_acker(Some(100), 100, t),
+                "parity must still credit the peer at t={t}"
+            );
+        }
+        // Writes resume and our frontier passes where the peer froze. The staleness
+        // window elapsed long ago, so demotion is immediate rather than 1500ms away.
+        assert!(
+            pl.check_sole_acker(Some(100), 200, 60_500),
+            "a peer frozen through the idle must demote as soon as we advance past it"
+        );
+    }
+
+    /// The healthy counterpart: a peer that keeps moving does refresh the stamps, so it
+    /// is never demoted for merely having been idle earlier.
+    #[test]
+    fn a_moving_peer_at_parity_keeps_its_liveness_credit() {
+        let mut pl = PeerStateTracker::new(1500);
+        assert!(!pl.check_sole_acker(Some(100), 100, 0));
+        assert!(!pl.check_sole_acker(Some(200), 200, 20_000));
+        // Frontier moves past the peer's last ack, but it advanced recently ⇒ not stale.
+        assert!(!pl.check_sole_acker(Some(200), 300, 20_500));
+    }
+
+    /// A peer ahead of us (faster standby) is covering just as much.
+    #[test]
+    fn a_peer_ahead_of_our_frontier_is_credited_back() {
+        let mut pl = PeerStateTracker::new(1500);
+        assert!(pl.check_sole_acker(None, 100, 0));
+        assert!(!pl.check_sole_acker(Some(500), 100, 500));
+    }
+
+    /// Demotion must survive the parity shortcut: once our frontier moves past where
+    /// the peer froze, the shortcut stops matching and the time-based rule applies.
+    #[test]
+    fn a_peer_frozen_below_our_advancing_frontier_still_demotes() {
+        let mut pl = PeerStateTracker::new(1500);
+        assert!(!pl.check_sole_acker(Some(100), 100, 0)); // parity, covering
+        assert!(!pl.check_sole_acker(Some(100), 200, 1000)); // we advanced, not yet stale
+        assert!(pl.check_sole_acker(Some(100), 300, 1600)); // stale ⇒ sole
     }
 }
