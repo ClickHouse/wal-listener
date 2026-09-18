@@ -225,6 +225,29 @@ impl PeerStateTracker {
             self.last_peer_lsn = None;
             return self.sole;
         };
+        // A peer at or past our durable frontier is covering the quorum by definition:
+        // there is nothing left for it to advance to. Requiring ADVANCE conflates "the
+        // primary produced no WAL this tick" with "the peer may be dead", and on any
+        // cluster without continuous sub-second writes that is nearly every tick -- the
+        // credit-back counter resets before it can reach PEER_CREDIT_POLLS, so a
+        // receiver that was ever sole acker stays sole acker indefinitely even with a
+        // healthy standby sitting at parity.
+        //
+        // Demotion is unaffected where it matters: a dead peer's LSN freezes while our
+        // frontier keeps advancing, so this stops matching and the time-based rule
+        // below takes over. It does hold when BOTH are frozen -- peer dead and no WAL
+        // arriving -- but with nothing being written there are no commits to stall, and
+        // the disruption gate's availability arm independently requires a connected
+        // primary.
+        if lsn >= frontier {
+            self.sole = false;
+            self.good_polls = 0;
+            self.last_peer_lsn = Some(lsn);
+            self.peer_moved_at_ms = now_ms;
+            self.frontier_at_peer_move = frontier;
+            return self.sole;
+        }
+
         let advanced = self.last_peer_lsn.is_none_or(|p| lsn > p);
         if advanced {
             self.last_peer_lsn = Some(lsn);
@@ -289,17 +312,55 @@ mod tests {
     #[test]
     fn frozen_peer_without_our_progress_is_not_sole() {
         let mut pl = PeerStateTracker::new(1500);
-        assert!(!pl.check_sole_acker(Some(100), 100, 0));
+        // Peer behind our frontier, so the parity shortcut does not apply and this
+        // still exercises the frozen path it was written for.
+        assert!(!pl.check_sole_acker(Some(100), 150, 0));
         // peer frozen and OUR frontier flat ⇒ no evidence the peer is dead
-        assert!(!pl.check_sole_acker(Some(100), 100, 5000));
+        assert!(!pl.check_sole_acker(Some(100), 150, 5000));
     }
 
+    /// A peer still catching up is behind our frontier, so it is not yet evidence of
+    /// coverage -- that path stays count-based to avoid flapping on a peer that is
+    /// streaming but not keeping up.
     #[test]
-    fn returned_peer_is_lazily_credited_back() {
+    fn a_catching_up_peer_is_lazily_credited_back() {
+        let mut pl = PeerStateTracker::new(1500);
+        assert!(pl.check_sole_acker(None, 400, 0)); // sole
+        assert!(pl.check_sole_acker(Some(100), 400, 500)); // good 1, still sole
+        assert!(pl.check_sole_acker(Some(200), 400, 1000)); // good 2, still sole
+        assert!(!pl.check_sole_acker(Some(300), 400, 1500)); // good 3 ⇒ credited
+    }
+
+    /// The case that pinned a live receiver: a standby at parity with our frontier is
+    /// covering the quorum, but on a cluster without continuous sub-second writes its
+    /// LSN rarely advances between two 500ms polls, so the count-based path never
+    /// completed and the receiver stayed sole acker -- and therefore unmovable -- for
+    /// as long as it ran.
+    #[test]
+    fn a_peer_at_parity_is_credited_back_without_advancing() {
         let mut pl = PeerStateTracker::new(1500);
         assert!(pl.check_sole_acker(None, 100, 0)); // sole
-        assert!(pl.check_sole_acker(Some(100), 100, 500)); // good 1, still sole
-        assert!(pl.check_sole_acker(Some(200), 200, 1000)); // good 2, still sole
-        assert!(!pl.check_sole_acker(Some(300), 300, 1500)); // good 3 ⇒ credited
+        assert!(!pl.check_sole_acker(Some(100), 100, 500)); // parity ⇒ credited at once
+        // and it stays credited while the pair sits idle at the same LSN
+        assert!(!pl.check_sole_acker(Some(100), 100, 5000));
+        assert!(!pl.check_sole_acker(Some(100), 100, 50_000));
+    }
+
+    /// A peer ahead of us (faster standby) is covering just as much.
+    #[test]
+    fn a_peer_ahead_of_our_frontier_is_credited_back() {
+        let mut pl = PeerStateTracker::new(1500);
+        assert!(pl.check_sole_acker(None, 100, 0));
+        assert!(!pl.check_sole_acker(Some(500), 100, 500));
+    }
+
+    /// Demotion must survive the parity shortcut: once our frontier moves past where
+    /// the peer froze, the shortcut stops matching and the time-based rule applies.
+    #[test]
+    fn a_peer_frozen_below_our_advancing_frontier_still_demotes() {
+        let mut pl = PeerStateTracker::new(1500);
+        assert!(!pl.check_sole_acker(Some(100), 100, 0)); // parity, covering
+        assert!(!pl.check_sole_acker(Some(100), 200, 1000)); // we advanced, not yet stale
+        assert!(pl.check_sole_acker(Some(100), 300, 1600)); // stale ⇒ sole
     }
 }
