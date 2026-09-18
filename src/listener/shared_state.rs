@@ -30,14 +30,14 @@ pub(crate) const WAL_SEGMENT_SIZE: u64 = 16 * 1024 * 1024;
 
 /// A new primary to stream from, set by `POST /v1/connect`.
 #[derive(Clone, Debug)]
-pub(crate) struct Retarget {
+pub(crate) struct TargetPrimary {
     pub host: String,
     pub port: u16,
 }
 
 /// State shared across the runtime boundary between the receiver hot path and
 /// the sync-replica controller. The atomic fields are single-writer (plain
-/// load/store, no locks); `retarget` is a `Mutex` because it carries a `String`
+/// load/store, no locks); `target_primary` is a `Mutex` because it carries a `String`
 /// and is touched only on failover (off the per-frame path).
 pub(crate) struct SharedState {
     /// Durable fsync frontier. WRITER: hot path (`writer.sync` at fsync time).
@@ -52,10 +52,11 @@ pub(crate) struct SharedState {
     /// Max flush the hot path may advertise (back-pressure). `u64::MAX` = no cap.
     /// WRITER: disk manager sweep. READER: hot path `status_lsns`
     pub ack_ceiling: AtomicU64,
-    /// Pending re-target. WRITER: control API (`connect`). READER: hot
-    /// path reconnect loop, which applies + clears it on its next connect (polled
-    /// on the recv-timeout tick — the tokio-free hot path can't await a `Notify`).
-    pub retarget: Mutex<Option<Retarget>>,
+    /// Current target primary to stream from, set by `POST /v1/connect`.
+    pub target_primary: Mutex<TargetPrimary>,
+    /// Bumped on every replacement of `target_primary`, so each loop can notice its copy is
+    /// stale with an atomic load instead of taking the lock on its hot path.
+    pub target_primary_epoch: AtomicU64,
     /// A flag set if archival to the object store is requested. Set during the
     /// dr-tail upload, i.e. as a part of PG primary failover.
     pub archive_backlog_requested: AtomicBool,
@@ -95,7 +96,11 @@ impl Default for SharedState {
             fsyncd_lsn: AtomicU64::new(0),
             sole_acker: AtomicBool::new(false),
             ack_ceiling: AtomicU64::new(u64::MAX),
-            retarget: Mutex::new(None),
+            target_primary: Mutex::new(TargetPrimary {
+                host: String::new(),
+                port: 0,
+            }),
+            target_primary_epoch: AtomicU64::new(0),
             archive_backlog_requested: AtomicBool::new(false),
             archive_api_inprogress: AtomicU64::new(0),
             archived_gate: AtomicU64::new(0),

@@ -25,6 +25,14 @@ pub(crate) async fn run(
 ) -> Result<()> {
     // Shared services.
     let shared_state = Arc::new(SharedState::default());
+    // Seed the `SharedState::target_primary` from config
+    *shared_state
+        .target_primary
+        .lock()
+        .expect("Failed to set target_primary") = super::TargetPrimary {
+        host: pg_config.host.clone(),
+        port: pg_config.port,
+    };
 
     // 1. Initialize shared services.
     let seg_size = WAL_SEGMENT_SIZE;

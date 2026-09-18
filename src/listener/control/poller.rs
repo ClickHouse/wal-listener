@@ -36,6 +36,8 @@ pub(crate) async fn run(
     cfg: PgConfig,
     disk_manager: Arc<DiskManager>,
 ) {
+    let mut cfg = cfg;
+    let mut applied_epoch = shared_state.target_primary_epoch.load(Ordering::Acquire);
     let mut conn: Option<ControlConn> = None;
     let mut peer_state = PeerStateTracker::new(PEER_STALENESS_MS);
     let started = Instant::now();
@@ -61,6 +63,27 @@ pub(crate) async fn run(
             // Skip scheduled iteration in the same loop tick
             next_disk_manager = elapsed + DISK_MANAGER_INTERVAL;
             disk_manager.sweep(None, true);
+        }
+
+        // Reconnect to the new primary if the epoch changed.
+        let epoch = shared_state.target_primary_epoch.load(Ordering::Acquire);
+        if epoch != applied_epoch {
+            let target = shared_state
+                .target_primary
+                .lock()
+                .expect("target mutex")
+                .clone();
+            tracing::info!(
+                target = "sync_replica",
+                "control loop re-targeting to {}:{}",
+                target.host,
+                target.port
+            );
+            cfg.host = target.host;
+            cfg.port = target.port;
+            applied_epoch = epoch;
+            // Drop the connection to the old primary.
+            conn = None;
         }
 
         // Keeping the control connection alive

@@ -53,6 +53,15 @@ def test_failover_promote_standby_retarget_receiver_rpo_zero(stack, primary, sta
     assert wait(lambda: "receiver" in _streaming_apps(standby), timeout=120), (
         "receiver did not resume streaming from the promoted primary after /v1/connect"
     )
+    # The retarget is observable, not fire-and-forget: /v1/status reports the target
+    # both loops are using, so a control loop still dialling the demoted host is
+    # visible rather than silently degrading sole-acker and retention.
+    assert wait(
+        lambda: control.get("/v1/status").json().get("targetPrimary", "").startswith(
+            stack.standby
+        ),
+        timeout=60,
+    ), f"status still reports the old target: {control.get('/v1/status').json()}"
 
     # 5. Its durable frontier advances on the new primary's writes.
     before = frontier(control)

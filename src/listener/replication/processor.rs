@@ -105,6 +105,8 @@ pub(crate) struct WalProcessor {
     shared_state: Arc<SharedState>,
     /// SIGINT/SIGTERM flag to terminate the hot loop
     shutdown: Arc<AtomicBool>,
+    /// `SharedState::target_epoch` this loop has applied to `cfg`.
+    applied_target_epoch: AtomicU64,
 }
 
 impl WalProcessor {
@@ -116,6 +118,8 @@ impl WalProcessor {
         shared_state: Arc<SharedState>,
         shutdown: Arc<AtomicBool>,
     ) -> Self {
+        let applied_target_epoch =
+            AtomicU64::new(shared_state.target_primary_epoch.load(Ordering::Acquire));
         Self {
             archive_dir,
             cfg,
@@ -123,6 +127,7 @@ impl WalProcessor {
             seg_size,
             shared_state,
             shutdown,
+            applied_target_epoch,
         }
     }
 
@@ -146,7 +151,12 @@ impl WalProcessor {
             }
 
             // 1. Apply a pending re-target (failover) to the connect params.
-            if let Some(rt) = self.shared_state.retarget.lock().unwrap().take() {
+            if self.target_changed() {
+                let epoch = self
+                    .shared_state
+                    .target_primary_epoch
+                    .load(Ordering::Acquire);
+                let rt = self.shared_state.target_primary.lock().unwrap().clone();
                 tracing::info!(
                     target = "wal_receive",
                     "re-targeting primary to {}:{}",
@@ -155,6 +165,7 @@ impl WalProcessor {
                 );
                 self.cfg.host = rt.host;
                 self.cfg.port = rt.port;
+                self.applied_target_epoch.store(epoch, Ordering::Release);
             }
 
             // 2. Connect + ensure the slot; retry with backoff while unreachable.
@@ -266,6 +277,16 @@ impl WalProcessor {
     }
 
     /// Open the replication connection and ensure the slot exists.
+    /// Whether `/v1/connect` has published a target newer than the one in `cfg`.
+    /// An atomic load, so the recv tick and the backoff sleep can check it without
+    /// taking the target lock.
+    fn target_changed(&self) -> bool {
+        self.shared_state
+            .target_primary_epoch
+            .load(Ordering::Acquire)
+            != self.applied_target_epoch.load(Ordering::Acquire)
+    }
+
     fn connect(&self) -> Result<SyncReplicationConn> {
         tracing::info!(
             target = "wal_receive",
@@ -315,7 +336,7 @@ impl WalProcessor {
                         tracing::info!(target = "wal_receive", "shutdown signal received");
                         return Ok(SessionEnd::Shutdown);
                     }
-                    if self.shared_state.retarget.lock().unwrap().is_some() {
+                    if self.target_changed() {
                         tracing::info!(target = "wal_receive", "re-target pending; ending session");
                         return Ok(SessionEnd::Retarget);
                     }
@@ -435,7 +456,7 @@ impl WalProcessor {
     fn sleep_interruptible(&self, duration: Duration) {
         let deadline = Instant::now() + duration;
         while Instant::now() < deadline {
-            if self.shutdown_requested() || self.shared_state.retarget.lock().unwrap().is_some() {
+            if self.shutdown_requested() || self.target_changed() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(50).min(deadline - Instant::now()));
@@ -454,6 +475,33 @@ mod tests {
 
     const SEG: u64 = 16;
     const CAP: u64 = CATCHUP_CAP_SEGMENTS * SEG;
+
+    /// Both loops follow the target by comparing epochs rather than consuming a
+    /// one-shot slot -- a slot would leave whichever loop read second on the old host.
+    #[test]
+    fn a_new_target_is_visible_until_this_loop_applies_it() {
+        let shared_state = Arc::new(SharedState::default());
+        let p = processor_for(shared_state.clone());
+        assert!(!p.target_changed(), "nothing published yet");
+
+        *shared_state.target_primary.lock().unwrap() = crate::listener::TargetPrimary {
+            host: "promoted".into(),
+            port: 5433,
+        };
+        shared_state
+            .target_primary_epoch
+            .fetch_add(1, Ordering::AcqRel);
+        assert!(p.target_changed(), "published but not yet applied");
+
+        // Reading it does not clear it; only recording the epoch does, which is what
+        // lets the other loop still see it.
+        assert!(p.target_changed());
+        p.applied_target_epoch.store(
+            shared_state.target_primary_epoch.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        assert!(!p.target_changed());
+    }
 
     #[test]
     fn stream_start_cold_start_uses_the_primary_tip() {
@@ -541,6 +589,7 @@ mod tests {
             seg_size: 16,
             shared_state,
             shutdown: Arc::new(AtomicBool::new(false)),
+            applied_target_epoch: AtomicU64::new(0),
         }
     }
 
