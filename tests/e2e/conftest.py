@@ -362,6 +362,14 @@ def control(stack):
 
 
 @pytest.fixture
+def admin(stack):
+    """The receiver's admin API — plain HTTP on its own port, no client cert. Returns a
+    callable so the container address is re-resolved per request."""
+    session = requests.Session()
+    return Control(lambda: f"http://{stack.receiver}:8445", session)
+
+
+@pytest.fixture
 def mtls_control(stack):
     """Factory for control-API clients presenting a chosen identity, for the CN-pinning
     negatives. `mtls_control("cp")` is the pinned identity (accepted); `mtls_control("repl")`
