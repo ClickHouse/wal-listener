@@ -74,6 +74,15 @@ pub(crate) struct SharedState {
     /// only the primary's archiver and freezes when the primary is gone.
     /// WRITER: uploader. READER: disruption gate.
     pub self_archived_lsn: AtomicU64,
+    /// In-flight `POST /v1/dr-tail` requests. Non-zero means a failover is actively
+    /// pulling the tail through us, so the staging dir is load-bearing RIGHT NOW.
+    /// WRITER: dr-tail route. READER: disruption gate.
+    pub dr_tail_active: AtomicU64,
+    /// [`now_ms`] the last dr-tail request finished; `0` = never served one. The
+    /// control plane retries on a 5s nap, so consent must stay withheld through the
+    /// gaps between requests, not just during them.
+    /// WRITER: dr-tail route. READER: disruption gate.
+    pub dr_tail_last_active_ms: AtomicU64,
 }
 
 impl Default for SharedState {
@@ -90,6 +99,8 @@ impl Default for SharedState {
             sole_acker_since_ms: AtomicU64::new(0),
             replication_alive_ms: AtomicU64::new(0),
             self_archived_lsn: AtomicU64::new(0),
+            dr_tail_active: AtomicU64::new(0),
+            dr_tail_last_active_ms: AtomicU64::new(0),
         }
     }
 }

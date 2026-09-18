@@ -37,10 +37,17 @@ const LIVENESS_MAX_MS: u64 = 3 * STATUS_UPDATE_INTERVAL.as_millis() as u64;
 /// Poll-back interval offered when the block is not time-based, so the caller never
 /// has to invent a cadence.
 const DEFAULT_RETRY_SECS: u64 = 15;
+/// Consent stays withheld this long after the last dr-tail request finished.
+///
+/// `prepare_taking_over` re-asks on a 5s nap for up to ten minutes, so the gaps between
+/// requests are part of one failover, not the end of it. Anything shorter than that nap
+/// lets a move land between two retries -- which is the whole failure being prevented.
+const DR_TAIL_COOLDOWN_SECS: u64 = 30;
 
 pub(crate) struct Thresholds {
     pub stable_ms: u64,
     pub liveness_max_ms: u64,
+    pub dr_tail_cooldown_ms: u64,
 }
 
 impl Default for Thresholds {
@@ -52,6 +59,7 @@ impl Default for Thresholds {
         Self {
             stable_ms: stable_secs * 1000,
             liveness_max_ms: LIVENESS_MAX_MS,
+            dr_tail_cooldown_ms: DR_TAIL_COOLDOWN_SECS * 1000,
         }
     }
 }
@@ -68,6 +76,10 @@ pub(crate) struct Snapshot {
     pub fsyncd_lsn: u64,
     /// Highest LSN known durable in the main archive, from either archiver.
     pub in_archive_lsn: u64,
+    /// In-flight dr-tail requests.
+    pub dr_tail_active: u64,
+    /// When the last dr-tail request finished; `0` = never served one.
+    pub dr_tail_last_active_ms: u64,
 }
 
 impl Snapshot {
@@ -84,6 +96,8 @@ impl Snapshot {
                 .archived_gate
                 .load(Ordering::Acquire)
                 .max(state.self_archived_lsn.load(Ordering::Acquire)),
+            dr_tail_active: state.dr_tail_active.load(Ordering::Acquire),
+            dr_tail_last_active_ms: state.dr_tail_last_active_ms.load(Ordering::Acquire),
         }
     }
 }
@@ -107,7 +121,14 @@ fn allow() -> Verdict {
 
 /// Decide whether this receiver may be moved.
 ///
-/// Two independent ways to be safe:
+/// A **dr-tail upload in flight is an unconditional block**, ahead of both arms: during
+/// a failover the candidate replays from the `dr-tail/` prefix we are still writing, and
+/// the staging dir feeding it does not survive a pod move. The durability arm cannot
+/// cover this — it measures the MAIN archive, a different prefix with a different
+/// completeness criterion, and it reads "safe" exactly when the primary is down, which
+/// is when a failover is happening.
+///
+/// Otherwise, two independent ways to be safe:
 /// - **Availability arm** — a peer is covering the synchronous quorum and the link to
 ///   the primary is up, both stably. Losing us costs a catch-up, not writes.
 /// - **Durability arm** — no primary to re-stream from, but everything we hold is
@@ -119,6 +140,29 @@ fn allow() -> Verdict {
 /// receive thread wedges, so the stamp is the only evidence that it is alive.
 pub(crate) fn evaluate(s: &Snapshot, t: &Thresholds) -> Verdict {
     let age = |since: u64| s.now_ms.saturating_sub(since);
+
+    if s.dr_tail_active > 0 {
+        return Verdict {
+            allowed: false,
+            reasons: vec![format!(
+                "{} dr-tail upload(s) in flight; the staging dir is the candidate's only source",
+                s.dr_tail_active
+            )],
+            retry_after_s: t.dr_tail_cooldown_ms.div_ceil(1000),
+        };
+    }
+    if s.dr_tail_last_active_ms != 0 {
+        let idle = age(s.dr_tail_last_active_ms);
+        if idle < t.dr_tail_cooldown_ms {
+            return Verdict {
+                allowed: false,
+                reasons: vec![format!(
+                    "served a dr-tail upload {idle}ms ago; a failover retry is still expected"
+                )],
+                retry_after_s: (t.dr_tail_cooldown_ms - idle).div_ceil(1000),
+            };
+        }
+    }
 
     if s.replication_alive_ms == 0 || age(s.replication_alive_ms) > t.liveness_max_ms {
         return Verdict {
@@ -338,6 +382,7 @@ mod tests {
         Thresholds {
             stable_ms: STABLE_MS,
             liveness_max_ms: LIVENESS_MAX_MS,
+            dr_tail_cooldown_ms: DR_TAIL_COOLDOWN_SECS * 1000,
         }
     }
 
@@ -352,6 +397,8 @@ mod tests {
             sole_acker_since_ms: NOW - 10 * STABLE_MS,
             fsyncd_lsn: 5000,
             in_archive_lsn: 1000,
+            dr_tail_active: 0,
+            dr_tail_last_active_ms: 0,
         }
     }
 
@@ -527,6 +574,87 @@ mod tests {
             allow(),
             "everything we hold is in the archive: losing the dir costs nothing"
         );
+    }
+
+    /// The headline of this arm: an in-flight upload outranks every other signal,
+    /// including a fully healthy cluster that the availability arm would wave through.
+    #[test]
+    fn an_in_flight_dr_tail_upload_blocks_a_healthy_receiver() {
+        let s = Snapshot {
+            dr_tail_active: 1,
+            ..healthy()
+        };
+        let v = evaluate(&s, &thresholds());
+        assert!(!v.allowed);
+        assert!(
+            v.reasons[0].contains("dr-tail upload(s) in flight"),
+            "{:?}",
+            v.reasons
+        );
+    }
+
+    /// The case the durability arm gets wrong on its own. Primary down and everything
+    /// retained is in the MAIN archive, so that arm says "allowed" — but the candidate
+    /// replays from `dr-tail/`, which we are still writing out of a staging dir that a
+    /// pod move deletes.
+    #[test]
+    fn an_in_flight_dr_tail_upload_outranks_the_durability_arm() {
+        let base = Snapshot {
+            primary_connected: false,
+            fsyncd_lsn: 1000,
+            in_archive_lsn: 1000,
+            ..healthy()
+        };
+        assert!(
+            evaluate(&base, &thresholds()).allowed,
+            "durability arm should allow"
+        );
+
+        let s = Snapshot {
+            dr_tail_active: 1,
+            ..base
+        };
+        assert!(!evaluate(&s, &thresholds()).allowed);
+    }
+
+    /// `prepare_taking_over` re-asks on a 5s nap, so the gap between two retries is
+    /// still the same failover. Consent must not reopen in that gap.
+    #[test]
+    fn consent_stays_withheld_through_the_gap_between_dr_tail_retries() {
+        let t = thresholds();
+        let s = Snapshot {
+            dr_tail_last_active_ms: NOW - 5_000,
+            ..healthy()
+        };
+        let v = evaluate(&s, &t);
+        assert!(!v.allowed);
+        assert!(
+            v.reasons[0].contains("dr-tail upload 5000ms ago"),
+            "{:?}",
+            v.reasons
+        );
+        assert_eq!(v.retry_after_s, (t.dr_tail_cooldown_ms - 5_000) / 1000);
+    }
+
+    #[test]
+    fn the_dr_tail_block_releases_once_the_cooldown_elapses() {
+        let t = thresholds();
+        let s = Snapshot {
+            dr_tail_last_active_ms: NOW - t.dr_tail_cooldown_ms,
+            ..healthy()
+        };
+        assert!(evaluate(&s, &t).allowed);
+    }
+
+    /// A receiver that has never served a dr-tail upload must not be pinned by the
+    /// zero stamp -- the same trap the liveness heartbeat has.
+    #[test]
+    fn a_receiver_that_never_served_a_dr_tail_upload_is_not_blocked() {
+        let s = Snapshot {
+            dr_tail_last_active_ms: 0,
+            ..healthy()
+        };
+        assert!(evaluate(&s, &thresholds()).allowed);
     }
 
     #[test]
