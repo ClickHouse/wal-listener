@@ -229,13 +229,7 @@ impl PeerStateTracker {
         if lsn >= frontier {
             self.sole = false;
             self.good_polls = 0;
-            // Parity justifies "not sole" -- the peer has acked as far as we have --
-            // but it is NOT evidence that the peer is still alive. A peer that died at
-            // the LSN we are also sitting at looks identical to a healthy idle one for
-            // as long as no WAL arrives, so only real movement may advance the liveness
-            // stamps. Refreshing them on every idle tick restarts the demotion clock,
-            // and demotion is the direction that must stay bounded in wall-clock time:
-            // while we wrongly believe a dead peer is acking, commits STALL.
+            // Only mark peer LSN moving if it actually moved
             if self.last_peer_lsn.is_none_or(|p| lsn > p) {
                 self.last_peer_lsn = Some(lsn);
                 self.peer_moved_at_ms = now_ms;
