@@ -137,10 +137,10 @@ impl WalProcessor {
             recovery_lsn.unwrap_or(0),
         )?;
 
+        let mut last_timeline: Option<u32> = None;
         // Main receiver loop. Re-connect on disconnections or re-target
         // and invoke the a single session loop
         'session: loop {
-            self.heartbeat();
             if self.shutdown_requested() {
                 break 'session;
             }
@@ -236,10 +236,14 @@ impl WalProcessor {
             );
 
             // 6. Stream until the session ends, then loop to reconnect.
-            self.set_primary_connected(true);
-            let session = self.run_session(&mut conn, &mut writer, &mut timeline, &mut next_start);
-            self.set_primary_connected(false);
-            match session {
+            // A gate from a previous timeline reads too high on the new one: as a
+            // resume floor it would skip un-archived WAL, and as a safety gate it would
+            // permit a move we cannot justify. Drop it and let the live values refill.
+            if last_timeline.replace(timeline) != Some(timeline) {
+                self.shared_state.archived_gate.store(0, Ordering::Release);
+            }
+            self.shared_state.set_stream_start();
+            match self.run_session(&mut conn, &mut writer, &mut timeline, &mut next_start) {
                 Ok(SessionEnd::Shutdown) => break 'session,
                 Ok(SessionEnd::Retarget) => {
                     tracing::info!(target = "wal_receive", "connect: re-target requested")
@@ -260,28 +264,6 @@ impl WalProcessor {
     }
 
     /// Open the replication connection and ensure the slot exists.
-    /// Publish the replication link state, stamping the change moment.
-    fn set_primary_connected(&self, connected: bool) {
-        let prev = self
-            .shared_state
-            .primary_connected
-            .swap(connected, Ordering::Release);
-        if prev != connected {
-            self.shared_state
-                .primary_connected_since_ms
-                .store(now_ms(), Ordering::Release);
-        }
-    }
-
-    /// Liveness for the disruption gate: the API answers from the tokio runtime, which
-    /// keeps responding when this thread wedges, so the gate needs a stamp only this
-    /// thread can advance.
-    fn heartbeat(&self) {
-        self.shared_state
-            .replication_alive_ms
-            .store(now_ms(), Ordering::Release);
-    }
-
     fn connect(&self) -> Result<SyncReplicationConn> {
         tracing::info!(
             target = "wal_receive",
@@ -309,7 +291,9 @@ impl WalProcessor {
 
         let mut pending_event: Option<WalRecv> = None;
         loop {
-            self.heartbeat();
+            self.shared_state
+                .stream_last_heartbeat_ms
+                .store(now_ms(), Ordering::Release);
             let (write, flush) = self.status_lsns(writer);
             let event = match pending_event.take() {
                 // Process already pending event from the previous iteration

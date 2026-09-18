@@ -1,12 +1,6 @@
-//! The admin API — `GET /validate-shutdown`, the receiver's own answer to "may I be
-//! moved right now?".
-//!
-//! Served on a **separate port** (`WAL_LISTENER_ADMIN_API_PORT`) in the clear, holding
-//! only [`SharedState`]. The control API's port stays mTLS-pinned: `/v1/connect`
-//! re-points the replication stream at an arbitrary host and must never be reachable
-//! unauthenticated. This endpoint is read-only and side-effect free.
-//!
-//! The verdict is deliberately conservative — see [`evaluate`].
+//! The admin API — expected to be cluster-local and invoked by an actor who controls
+//! the lifecycle of the wal-listener.
+//! Served on WAL_LISTENER_ADMIN_API_PORT
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -24,82 +18,34 @@ use tokio::net::TcpListener;
 use super::replication::STATUS_UPDATE_INTERVAL;
 use super::{SharedState, now_ms};
 
-/// How long `sole_acker` / `primary_connected` must have held their safe value before a
-/// move is permitted. A standby that has just come back is not yet proven.
-const DEFAULT_STABLE_SECS: u64 = 60;
-/// Hot path considered wedged past this, regardless of what it last published.
-///
-/// Derived from the receive loop's own cadence, not picked: while the stream is idle
-/// that loop sits in a blocking socket read for [`STATUS_UPDATE_INTERVAL`], so the
-/// heartbeat advances only that often and any shorter window would call a healthy
-/// idle receiver dead. Three intervals leaves room for a slow tick.
-const LIVENESS_MAX_MS: u64 = 3 * STATUS_UPDATE_INTERVAL.as_millis() as u64;
-/// Poll-back interval offered when the block is not time-based, so the caller never
-/// has to invent a cadence.
-const DEFAULT_RETRY_SECS: u64 = 15;
-/// Consent stays withheld this long after the last dr-tail request finished.
-///
-/// `prepare_taking_over` re-asks on a 5s nap for up to ten minutes, so the gaps between
-/// requests are part of one failover, not the end of it. Anything shorter than that nap
-/// lets a move land between two retries -- which is the whole failure being prevented.
-const DR_TAIL_COOLDOWN_SECS: u64 = 30;
+/// How many stable session seconds require to allow movement.
+const STABLE_SECS: u64 = 15;
 
+/// How fresh should be stream heartbeat for the replication to be considered healthy.
+/// conted as constant multipled by the regular statius update frequency.
+const LIVENESS_MAX_MS: u64 = 5 * STATUS_UPDATE_INTERVAL.as_millis() as u64;
+
+/// default retry-after reply
+const DEFAULT_RETRY_SECS: u64 = 10;
 pub(crate) struct Thresholds {
     pub stable_ms: u64,
     pub liveness_max_ms: u64,
-    pub dr_tail_cooldown_ms: u64,
 }
 
 impl Default for Thresholds {
     fn default() -> Self {
-        let stable_secs = std::env::var("WAL_LISTENER_DISRUPTION_STABLE_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_STABLE_SECS);
         Self {
-            stable_ms: stable_secs * 1000,
+            stable_ms: STABLE_SECS * 1000,
             liveness_max_ms: LIVENESS_MAX_MS,
-            dr_tail_cooldown_ms: DR_TAIL_COOLDOWN_SECS * 1000,
         }
     }
 }
 
-/// One consistent read of the state the verdict depends on.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Snapshot {
-    pub now_ms: u64,
-    pub replication_alive_ms: u64,
-    pub primary_connected: bool,
-    pub primary_connected_since_ms: u64,
-    pub sole_acker: bool,
-    pub sole_acker_since_ms: u64,
-    pub fsyncd_lsn: u64,
-    /// Highest LSN known durable in the main archive, from either archiver.
-    pub in_archive_lsn: u64,
-    /// In-flight dr-tail requests.
-    pub dr_tail_active: u64,
-    /// When the last dr-tail request finished; `0` = never served one.
-    pub dr_tail_last_active_ms: u64,
-}
-
-impl Snapshot {
-    fn read(state: &SharedState) -> Self {
-        Self {
-            now_ms: now_ms(),
-            replication_alive_ms: state.replication_alive_ms.load(Ordering::Acquire),
-            primary_connected: state.primary_connected.load(Ordering::Acquire),
-            primary_connected_since_ms: state.primary_connected_since_ms.load(Ordering::Acquire),
-            sole_acker: state.sole_acker.load(Ordering::Relaxed),
-            sole_acker_since_ms: state.sole_acker_since_ms.load(Ordering::Acquire),
-            fsyncd_lsn: state.fsyncd_lsn.load(Ordering::Acquire),
-            in_archive_lsn: state
-                .archived_gate
-                .load(Ordering::Acquire)
-                .max(state.self_archived_lsn.load(Ordering::Acquire)),
-            dr_tail_active: state.dr_tail_active.load(Ordering::Acquire),
-            dr_tail_last_active_ms: state.dr_tail_last_active_ms.load(Ordering::Acquire),
-        }
-    }
+/// Whether the stream is still running, from the freshness of its last heartbeat.
+/// There is no flag to read: a hung receive thread cannot clear one.
+fn streaming(state: &SharedState, now: u64, t: &Thresholds) -> bool {
+    let beat = state.stream_last_heartbeat_ms.load(Ordering::Acquire);
+    beat != 0 && now.saturating_sub(beat) <= t.liveness_max_ms
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -109,6 +55,21 @@ pub(crate) struct Verdict {
     /// When to ask again. The caller turns this straight into a requeue delay, so the
     /// receiver owns the cadence rather than the caller guessing one.
     pub retry_after_s: u64,
+}
+
+/// Whether `since` has held long enough, and if not, why and for how much longer.
+fn held_for(now: u64, since: u64, t: &Thresholds, label: &str) -> Option<(String, u64)> {
+    let age = now.saturating_sub(since);
+    if since == 0 {
+        Some((format!("{label} not yet observed"), 0))
+    } else if age < t.stable_ms {
+        Some((
+            format!("{label} stable for {age}ms, need {}ms", t.stable_ms),
+            t.stable_ms - age,
+        ))
+    } else {
+        None
+    }
 }
 
 fn allow() -> Verdict {
@@ -138,52 +99,33 @@ fn allow() -> Verdict {
 /// Everything else blocks, including a hot path that has stopped heart-beating: this
 /// endpoint answers from the tokio runtime and stays responsive when the tokio-free
 /// receive thread wedges, so the stamp is the only evidence that it is alive.
-pub(crate) fn evaluate(s: &Snapshot, t: &Thresholds) -> Verdict {
-    let age = |since: u64| s.now_ms.saturating_sub(since);
-
-    if s.dr_tail_active > 0 {
+pub(crate) fn evaluate(state: &SharedState, now: u64, t: &Thresholds) -> Verdict {
+    let in_flight = state.dr_tail_upload_active.load(Ordering::Acquire);
+    if in_flight > 0 {
         return Verdict {
             allowed: false,
             reasons: vec![format!(
-                "{} dr-tail upload(s) in flight; the staging dir is the candidate's only source",
-                s.dr_tail_active
-            )],
-            retry_after_s: t.dr_tail_cooldown_ms.div_ceil(1000),
-        };
-    }
-    if s.dr_tail_last_active_ms != 0 {
-        let idle = age(s.dr_tail_last_active_ms);
-        if idle < t.dr_tail_cooldown_ms {
-            return Verdict {
-                allowed: false,
-                reasons: vec![format!(
-                    "served a dr-tail upload {idle}ms ago; a failover retry is still expected"
-                )],
-                retry_after_s: (t.dr_tail_cooldown_ms - idle).div_ceil(1000),
-            };
-        }
-    }
-
-    if s.replication_alive_ms == 0 || age(s.replication_alive_ms) > t.liveness_max_ms {
-        return Verdict {
-            allowed: false,
-            reasons: vec![format!(
-                "replication loop has not reported for {}ms",
-                age(s.replication_alive_ms)
+                "{in_flight} dr-tail upload(s) in flight; the staging dir is the candidate's only source"
             )],
             retry_after_s: DEFAULT_RETRY_SECS,
         };
     }
 
-    if !s.primary_connected {
-        return if s.fsyncd_lsn <= s.in_archive_lsn {
+    // Not streaming covers both "the primary is gone" and "our receive thread
+    // wedged", and the gate cannot tell them apart -- nor does it need to. Either way
+    // there is nothing to re-stream from, so the staging dir is expendable only once
+    // the archive holds everything in it.
+    if !streaming(state, now, t) {
+        let held = state.fsyncd_lsn.load(Ordering::Acquire);
+        let archived = state.archived_gate.load(Ordering::Acquire);
+        return if held <= archived {
             allow()
         } else {
             Verdict {
                 allowed: false,
                 reasons: vec![format!(
-                    "no primary and {} bytes of retained WAL are not in the archive",
-                    s.fsyncd_lsn - s.in_archive_lsn
+                    "not streaming and {} bytes of retained WAL are not in the archive",
+                    held - archived
                 )],
                 retry_after_s: DEFAULT_RETRY_SECS,
             }
@@ -192,32 +134,28 @@ pub(crate) fn evaluate(s: &Snapshot, t: &Thresholds) -> Verdict {
 
     let mut reasons = Vec::new();
     let mut wait_ms = 0u64;
-    let mut stable = |flag_ok: bool, since: u64, unmet: String, unstable: &str| {
-        if !flag_ok {
-            reasons.push(unmet);
-        } else if since == 0 {
-            reasons.push(format!("{unstable} not yet observed"));
-        } else if age(since) < t.stable_ms {
-            wait_ms = wait_ms.max(t.stable_ms - age(since));
-            reasons.push(format!(
-                "{unstable} stable for {}ms, need {}ms",
-                age(since),
-                t.stable_ms
-            ));
+    let mut note = |held: Option<(String, u64)>| {
+        if let Some((why, wait)) = held {
+            reasons.push(why);
+            wait_ms = wait_ms.max(wait);
         }
     };
-    stable(
-        !s.sole_acker,
-        s.sole_acker_since_ms,
-        "sole synchronous acker".to_string(),
-        "non-sole-acker",
-    );
-    stable(
-        s.primary_connected,
-        s.primary_connected_since_ms,
-        "primary disconnected".to_string(),
-        "primary-connected",
-    );
+    if state.sole_acker.load(Ordering::Relaxed) {
+        note(Some(("sole synchronous acker".to_string(), 0)));
+    } else {
+        note(held_for(
+            now,
+            state.sole_acker_since_ms.load(Ordering::Acquire),
+            t,
+            "non-sole-acker",
+        ));
+    }
+    note(held_for(
+        now,
+        state.stream_up_since_ms.load(Ordering::Acquire),
+        t,
+        "stream-up",
+    ));
 
     if reasons.is_empty() {
         allow()
@@ -245,8 +183,7 @@ fn json(status: StatusCode, body: serde_json::Value) -> Response<Full<Bytes>> {
 async fn route(req: Request<Incoming>, state: Arc<SharedState>) -> Response<Full<Bytes>> {
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/validate-shutdown") => {
-            let snapshot = Snapshot::read(&state);
-            let v = evaluate(&snapshot, &Thresholds::default());
+            let v = evaluate(&state, now_ms(), &Thresholds::default());
             json(
                 StatusCode::OK,
                 serde_json::json!({
@@ -367,8 +304,9 @@ pub(crate) async fn hold_shutdown_while_sole_acker(
 }
 
 /// Whether going away right now would leave the primary with no synchronous acker.
+/// Only while actually streaming: if the stream is down nothing is waiting on us.
 fn blocking_commits(state: &SharedState) -> bool {
-    state.sole_acker.load(Ordering::Relaxed) && state.primary_connected.load(Ordering::Acquire)
+    state.sole_acker.load(Ordering::Relaxed) && streaming(state, now_ms(), &Thresholds::default())
 }
 
 #[cfg(test)]
@@ -382,30 +320,30 @@ mod tests {
         Thresholds {
             stable_ms: STABLE_MS,
             liveness_max_ms: LIVENESS_MAX_MS,
-            dr_tail_cooldown_ms: DR_TAIL_COOLDOWN_SECS * 1000,
         }
     }
 
-    /// The steady state: peer covering the quorum, primary up, both long settled.
-    fn healthy() -> Snapshot {
-        Snapshot {
-            now_ms: NOW,
-            replication_alive_ms: NOW - 100,
-            primary_connected: true,
-            primary_connected_since_ms: NOW - 10 * STABLE_MS,
-            sole_acker: false,
-            sole_acker_since_ms: NOW - 10 * STABLE_MS,
-            fsyncd_lsn: 5000,
-            in_archive_lsn: 1000,
-            dr_tail_active: 0,
-            dr_tail_last_active_ms: 0,
-        }
+    /// The steady state: peer covering the quorum, stream up, both long settled, and
+    /// holding WAL the archive does not have. Tests mutate one field off this.
+    fn healthy() -> SharedState {
+        let st = SharedState::default();
+        st.stream_last_heartbeat_ms
+            .store(NOW - 100, Ordering::Release);
+        st.stream_up_since_ms
+            .store(NOW - 10 * STABLE_MS, Ordering::Release);
+        st.sole_acker_since_ms
+            .store(NOW - 10 * STABLE_MS, Ordering::Release);
+        st.fsyncd_lsn.store(5000, Ordering::Release);
+        st.archived_gate.store(1000, Ordering::Release);
+        st
     }
 
-    fn state(sole: bool, connected: bool) -> Arc<SharedState> {
+    fn state(sole: bool, streaming: bool) -> Arc<SharedState> {
         let st = Arc::new(SharedState::default());
         st.sole_acker.store(sole, Ordering::Relaxed);
-        st.primary_connected.store(connected, Ordering::Release);
+        if streaming {
+            st.set_stream_start();
+        }
         st
     }
 
@@ -477,30 +415,40 @@ mod tests {
 
     #[test]
     fn healthy_receiver_may_move() {
-        assert_eq!(evaluate(&healthy(), &thresholds()), allow());
+        assert_eq!(evaluate(&healthy(), NOW, &thresholds()), allow());
     }
 
     #[test]
-    fn a_wedged_hot_path_blocks_even_though_the_api_still_answers() {
-        for alive in [0, NOW - LIVENESS_MAX_MS - 1] {
-            let s = Snapshot {
-                replication_alive_ms: alive,
-                ..healthy()
-            };
-            let v = evaluate(&s, &thresholds());
-            assert!(!v.allowed, "alive={alive} must block");
-            assert!(v.reasons[0].contains("replication loop"), "{v:?}");
+    fn a_wedged_hot_path_cannot_use_the_availability_arm() {
+        // The API answers from the tokio runtime and keeps answering when the
+        // tokio-free receive thread hangs. A wedged receiver must therefore never
+        // coast on "a peer covers the quorum" -- it has to satisfy the archive
+        // condition instead, because it cannot know the primary is still there.
+        for beat in [0, NOW - LIVENESS_MAX_MS - 1] {
+            let st = healthy();
+            st.stream_last_heartbeat_ms.store(beat, Ordering::Release);
+            st.archived_gate.store(4000, Ordering::Release);
+
+            let v = evaluate(&st, NOW, &thresholds());
+            assert!(
+                !v.allowed,
+                "beat={beat} holds un-archived WAL and must block"
+            );
+            assert!(v.reasons[0].contains("not streaming"), "{v:?}");
+
+            // ...and once the archive holds it all, moving it is fine -- a wedged pod
+            // is better restarted than kept.
+            st.archived_gate.store(5000, Ordering::Release);
+            assert_eq!(evaluate(&st, NOW, &thresholds()), allow());
         }
     }
 
     #[test]
     fn sole_acker_blocks_and_cannot_predict_when_it_clears() {
-        let s = Snapshot {
-            sole_acker: true,
-            sole_acker_since_ms: NOW - 10 * STABLE_MS,
-            ..healthy()
-        };
-        let v = evaluate(&s, &thresholds());
+        let st = healthy();
+        st.sole_acker.store(true, Ordering::Relaxed);
+
+        let v = evaluate(&st, NOW, &thresholds());
         assert!(!v.allowed);
         assert_eq!(v.reasons, vec!["sole synchronous acker".to_string()]);
         assert_eq!(
@@ -513,11 +461,11 @@ mod tests {
     fn a_just_returned_standby_blocks_until_it_has_held() {
         // The AZ-move case: the standby came back 10s ago, so the receiver stopped
         // being sole acker 10s ago and has 50s of the window left to serve.
-        let s = Snapshot {
-            sole_acker_since_ms: NOW - 10_000,
-            ..healthy()
-        };
-        let v = evaluate(&s, &thresholds());
+        let st = healthy();
+        st.sole_acker_since_ms
+            .store(NOW - 10_000, Ordering::Release);
+
+        let v = evaluate(&st, NOW, &thresholds());
         assert!(!v.allowed);
         assert_eq!(v.retry_after_s, 50, "tell the caller exactly when to retry");
         assert!(
@@ -527,23 +475,21 @@ mod tests {
     }
 
     #[test]
-    fn a_just_reconnected_primary_blocks_too() {
-        let s = Snapshot {
-            primary_connected_since_ms: NOW - 1_000,
-            ..healthy()
-        };
-        let v = evaluate(&s, &thresholds());
+    fn a_just_restarted_stream_blocks_too() {
+        let st = healthy();
+        st.stream_up_since_ms.store(NOW - 1_000, Ordering::Release);
+
+        let v = evaluate(&st, NOW, &thresholds());
         assert!(!v.allowed);
         assert_eq!(v.retry_after_s, 59);
     }
 
     #[test]
     fn state_never_observed_is_not_stable() {
-        let s = Snapshot {
-            sole_acker_since_ms: 0,
-            ..healthy()
-        };
-        let v = evaluate(&s, &thresholds());
+        let st = healthy();
+        st.sole_acker_since_ms.store(0, Ordering::Release);
+
+        let v = evaluate(&st, NOW, &thresholds());
         assert!(
             !v.allowed,
             "a value we have never seen change proves nothing"
@@ -552,25 +498,21 @@ mod tests {
     }
 
     #[test]
-    fn without_a_primary_the_archive_decides() {
+    fn when_not_streaming_the_archive_decides() {
         // Nothing to re-stream from, so the staging dir is only expendable once the
-        // main archive holds everything in it — a `hostPath` dir does not survive a move.
-        let holding = Snapshot {
-            primary_connected: false,
-            fsyncd_lsn: 5000,
-            in_archive_lsn: 4000,
-            ..healthy()
-        };
-        let v = evaluate(&holding, &thresholds());
+        // main archive holds everything in it -- a `hostPath` dir does not survive a move.
+        let st = healthy();
+        st.stream_last_heartbeat_ms
+            .store(NOW - LIVENESS_MAX_MS - 1, Ordering::Release);
+        st.archived_gate.store(4000, Ordering::Release);
+
+        let v = evaluate(&st, NOW, &thresholds());
         assert!(!v.allowed);
         assert!(v.reasons[0].contains("1000 bytes"), "{v:?}");
 
-        let drained = Snapshot {
-            in_archive_lsn: 5000,
-            ..holding
-        };
+        st.archived_gate.store(5000, Ordering::Release);
         assert_eq!(
-            evaluate(&drained, &thresholds()),
+            evaluate(&st, NOW, &thresholds()),
             allow(),
             "everything we hold is in the archive: losing the dir costs nothing"
         );
@@ -580,11 +522,10 @@ mod tests {
     /// including a fully healthy cluster that the availability arm would wave through.
     #[test]
     fn an_in_flight_dr_tail_upload_blocks_a_healthy_receiver() {
-        let s = Snapshot {
-            dr_tail_active: 1,
-            ..healthy()
-        };
-        let v = evaluate(&s, &thresholds());
+        let st = healthy();
+        st.dr_tail_upload_active.store(1, Ordering::Release);
+
+        let v = evaluate(&st, NOW, &thresholds());
         assert!(!v.allowed);
         assert!(
             v.reasons[0].contains("dr-tail upload(s) in flight"),
@@ -593,82 +534,39 @@ mod tests {
         );
     }
 
-    /// The case the durability arm gets wrong on its own. Primary down and everything
-    /// retained is in the MAIN archive, so that arm says "allowed" — but the candidate
+    /// The case the durability arm gets wrong on its own. Not streaming and everything
+    /// retained is in the MAIN archive, so that arm says "allowed" -- but the candidate
     /// replays from `dr-tail/`, which we are still writing out of a staging dir that a
     /// pod move deletes.
     #[test]
     fn an_in_flight_dr_tail_upload_outranks_the_durability_arm() {
-        let base = Snapshot {
-            primary_connected: false,
-            fsyncd_lsn: 1000,
-            in_archive_lsn: 1000,
-            ..healthy()
-        };
+        let st = healthy();
+        st.stream_last_heartbeat_ms
+            .store(NOW - LIVENESS_MAX_MS - 1, Ordering::Release);
+        st.fsyncd_lsn.store(1000, Ordering::Release);
+        st.archived_gate.store(1000, Ordering::Release);
         assert!(
-            evaluate(&base, &thresholds()).allowed,
+            evaluate(&st, NOW, &thresholds()).allowed,
             "durability arm should allow"
         );
 
-        let s = Snapshot {
-            dr_tail_active: 1,
-            ..base
-        };
-        assert!(!evaluate(&s, &thresholds()).allowed);
-    }
-
-    /// `prepare_taking_over` re-asks on a 5s nap, so the gap between two retries is
-    /// still the same failover. Consent must not reopen in that gap.
-    #[test]
-    fn consent_stays_withheld_through_the_gap_between_dr_tail_retries() {
-        let t = thresholds();
-        let s = Snapshot {
-            dr_tail_last_active_ms: NOW - 5_000,
-            ..healthy()
-        };
-        let v = evaluate(&s, &t);
-        assert!(!v.allowed);
-        assert!(
-            v.reasons[0].contains("dr-tail upload 5000ms ago"),
-            "{:?}",
-            v.reasons
-        );
-        assert_eq!(v.retry_after_s, (t.dr_tail_cooldown_ms - 5_000) / 1000);
-    }
-
-    #[test]
-    fn the_dr_tail_block_releases_once_the_cooldown_elapses() {
-        let t = thresholds();
-        let s = Snapshot {
-            dr_tail_last_active_ms: NOW - t.dr_tail_cooldown_ms,
-            ..healthy()
-        };
-        assert!(evaluate(&s, &t).allowed);
-    }
-
-    /// A receiver that has never served a dr-tail upload must not be pinned by the
-    /// zero stamp -- the same trap the liveness heartbeat has.
-    #[test]
-    fn a_receiver_that_never_served_a_dr_tail_upload_is_not_blocked() {
-        let s = Snapshot {
-            dr_tail_last_active_ms: 0,
-            ..healthy()
-        };
-        assert!(evaluate(&s, &thresholds()).allowed);
+        st.dr_tail_upload_active.store(1, Ordering::Release);
+        assert!(!evaluate(&st, NOW, &thresholds()).allowed);
     }
 
     #[test]
     fn the_durability_arm_ignores_the_sole_acker_window() {
-        // No primary means no commits to block, so the quorum argument is moot.
-        let s = Snapshot {
-            primary_connected: false,
-            primary_connected_since_ms: NOW - 1,
-            sole_acker: true,
-            sole_acker_since_ms: NOW - 1,
-            fsyncd_lsn: 100,
-            in_archive_lsn: 100,
-            ..healthy()
-        };
-        assert_eq!(evaluate(&s, &thresholds()), allow());
+        // Not streaming means no commits are waiting on us, so the quorum argument
+        // is moot -- including a sole-acker verdict from before the stream stopped.
+        let st = healthy();
+        st.stream_last_heartbeat_ms
+            .store(NOW - LIVENESS_MAX_MS - 1, Ordering::Release);
+        st.stream_up_since_ms.store(NOW - 1, Ordering::Release);
+        st.sole_acker.store(true, Ordering::Relaxed);
+        st.sole_acker_since_ms.store(NOW - 1, Ordering::Release);
+        st.fsyncd_lsn.store(100, Ordering::Release);
+        st.archived_gate.store(100, Ordering::Release);
+
+        assert_eq!(evaluate(&st, NOW, &thresholds()), allow());
     }
 }

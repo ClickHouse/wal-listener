@@ -26,6 +26,7 @@ use std::time::Duration;
 use anyhow::Result;
 
 use super::DiskFs;
+use super::archive_mark;
 use crate::listener::{SharedState, Uploader};
 use walrus::pg::wal::segment::SegmentName;
 
@@ -106,6 +107,17 @@ impl DiskManager {
         }
     }
 
+    /// Persist the merged archived gate so a restart knows it before the control loop
+    /// reconnects. Best-effort: a failure only costs a redundant re-fetch.
+    async fn persist_archived_gate(&self) {
+        let gate = self.shared_state.archived_gate.load(Ordering::Acquire);
+        if gate != 0
+            && let Err(e) = archive_mark::write(self.disk.root(), gate).await
+        {
+            tracing::warn!(target = "sync_replica", "record archived gate: {e:#}");
+        }
+    }
+
     /// One retention pass, given the primary's `last_archived` gate and if it's handling
     /// forced requested archival.
     pub(crate) fn sweep(self: &Arc<Self>, last_archived: Option<SegmentName>, requested: bool) {
@@ -175,11 +187,12 @@ impl DiskManager {
                     );
                     drained = outcome.drained;
                     if let Some(seg) = outcome.gate {
-                        self.shared_state.self_archived_lsn.fetch_max(
+                        self.shared_state.archived_gate.fetch_max(
                             seg.start_lsn(self.disk.seg_size()) + self.disk.seg_size(),
                             Ordering::Release,
                         );
                     }
+                    self.persist_archived_gate().await;
                     // 3. Prune what we just made durable.
                     self.prune_durable(last_archived).await?
                 }

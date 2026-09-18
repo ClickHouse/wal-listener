@@ -5,8 +5,8 @@ acker leaves the primary with nobody to satisfy `synchronous_commit`, so writes 
 `GET /validate-shutdown` on the admin port is the pod's independent, fail-closed veto —
 the operator ANDs it with the control plane's own verdict before evicting or deleting.
 
-The stack sets `WAL_LISTENER_DISRUPTION_STABLE_SECS=5` so the stability window is
-observable in seconds rather than the 60s default.
+`STABLE_S` mirrors the receiver's compiled-in stability window; there is no knob to
+shorten it, so the waits below have to accommodate it.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import time
 
 from helpers import wait
 
-STABLE_S = 5
+STABLE_S = 15
 
 
 def _churn(primary, table):
