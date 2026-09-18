@@ -102,7 +102,7 @@ pub(crate) async fn run(
         };
         let frontier = shared_state.fsyncd_lsn.load(Ordering::Acquire);
         let sole = peer_state.check_sole_acker(peer, frontier, now_ms);
-        let prev = shared_state.sole_acker.swap(sole, Ordering::Relaxed);
+        let prev = shared_state.set_sole_acker(sole);
         if prev != sole {
             tracing::info!(
                 target = "sync_replica",
@@ -136,7 +136,7 @@ pub(crate) async fn run(
 
 /// On any poll error, assume sole acker — the safe side (per-frame fsync).
 fn fail_safe(shared_state: &SharedState) {
-    shared_state.sole_acker.store(true, Ordering::Relaxed);
+    shared_state.set_sole_acker(true);
 }
 
 /// Bound control loop awaits. Logs and reports `None` on either failure or timeout —

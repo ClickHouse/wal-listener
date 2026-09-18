@@ -96,6 +96,14 @@ impl SyncReplicationConn {
         }
     }
 
+    /// When a standby-status update was last written to the socket. The receive loop
+    /// derives its liveness heartbeat from this rather than reading the clock on every
+    /// message: it already moves on the status cadence, and it proves the socket is
+    /// writable and the protocol is live, not merely that the thread is spinning.
+    pub(crate) fn last_status_at(&self) -> Instant {
+        self.last_status
+    }
+
     /// Build + send a `'r'` standby status update (`apply` mirrors `flush`) and
     /// reset the keepalive timer.
     fn send_status(&mut self, write: u64, flush: u64) -> Result<()> {

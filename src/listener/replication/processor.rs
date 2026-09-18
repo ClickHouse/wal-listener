@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::{STATUS_UPDATE_INTERVAL, SyncReplicationConn, WalEvent, WalRecv};
-use crate::listener::SharedState;
 use crate::listener::localstore::SyncSegmentWriter;
+use crate::listener::{SharedState, process_ms_at};
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::conn::PgConfig;
 
@@ -231,6 +231,8 @@ impl WalProcessor {
                 self.shared_state.archived_gate.store(0, Ordering::Release);
             }
 
+            self.shared_state.set_stream_start();
+
             // 5. Re-point the writer to the new timeline
             let mut next_start = start;
             writer.reset_for_timeline(timeline, next_start);
@@ -290,7 +292,19 @@ impl WalProcessor {
         conn.start_replication(Some(self.slot_name.as_str()), *next_start, *timeline)?;
 
         let mut pending_event: Option<WalRecv> = None;
+        // Seeded by `set_stream_start` before the loop; republished only when the
+        // transport actually sends a standby status, which is its own 10s timer.
+        let mut published_status_at = conn.last_status_at();
         loop {
+            // This runs per WAL message, so it must stay a register compare: no clock
+            // read, no division, and no store unless the status cadence has ticked.
+            let status_at = conn.last_status_at();
+            if status_at != published_status_at {
+                published_status_at = status_at;
+                self.shared_state
+                    .stream_last_heartbeat_ms
+                    .store(process_ms_at(status_at), Ordering::Release);
+            }
             let (write, flush) = self.status_lsns(writer);
             let event = match pending_event.take() {
                 // Process already pending event from the previous iteration
