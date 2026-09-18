@@ -123,7 +123,7 @@ pub(crate) async fn run(
             .await
             {
                 if let Some(seg) = last_archived {
-                    shared_state.archived_gate.store(
+                    shared_state.archived_gate.fetch_max(
                         seg.start_lsn(WAL_SEGMENT_SIZE) + WAL_SEGMENT_SIZE,
                         Ordering::Release,
                     );

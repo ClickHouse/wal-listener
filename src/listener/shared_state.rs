@@ -42,7 +42,7 @@ pub(crate) struct SharedState {
     /// A flag set if archival to the object store is requested. Set during the
     /// dr-tail upload, i.e. as a part of PG primary failover.
     pub archive_backlog_requested: AtomicBool,
-    /// End LSN of the primary's last archived segment.
+    /// Highest LSN known durable in the archive by either this listener or the primary.
     pub archived_gate: AtomicU64,
 }
 

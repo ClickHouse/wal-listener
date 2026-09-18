@@ -60,7 +60,7 @@ pub(crate) async fn run(
     shared_state
         .fsyncd_lsn
         .store(recovery_lsn.unwrap_or(0), Ordering::Release);
-    let archived_lsn = archive_mark::read(archive_dir, seg_size).await;
+    let archived_lsn = archive_mark::read(archive_dir).await;
     shared_state
         .archived_gate
         .store(archived_lsn.unwrap_or(0), Ordering::Release);

@@ -26,6 +26,7 @@ use std::time::Duration;
 use anyhow::Result;
 
 use super::DiskFs;
+use super::archive_mark;
 use crate::listener::{SharedState, Uploader};
 use walrus::pg::wal::segment::SegmentName;
 
@@ -106,6 +107,17 @@ impl DiskManager {
         }
     }
 
+    /// Persist the merged archived gate so a restart knows it before the control loop
+    /// reconnects. Best-effort: a failure only costs a redundant re-fetch.
+    async fn persist_archived_gate(&self) {
+        let gate = self.shared_state.archived_gate.load(Ordering::Acquire);
+        if gate != 0
+            && let Err(e) = archive_mark::write(self.disk.root(), gate).await
+        {
+            tracing::warn!(target = "sync_replica", "record archived gate: {e:#}");
+        }
+    }
+
     /// One retention pass, given the primary's `last_archived` gate and if it's handling
     /// forced requested archival.
     pub(crate) fn sweep(self: &Arc<Self>, last_archived: Option<SegmentName>, requested: bool) {
@@ -174,6 +186,13 @@ impl DiskManager {
                         outcome.skipped
                     );
                     drained = outcome.drained;
+                    if let Some(seg) = outcome.updated_gate {
+                        self.shared_state.archived_gate.fetch_max(
+                            seg.start_lsn(self.disk.seg_size()) + self.disk.seg_size(),
+                            Ordering::Release,
+                        );
+                    }
+                    self.persist_archived_gate().await;
                     // 3. Prune what we just made durable.
                     self.prune_durable(last_archived).await?
                 }
@@ -608,6 +627,48 @@ mod tests {
         assert!(dm.disk.list_archived().await.unwrap().is_empty());
         // nothing left ⇒ no back-pressure.
         assert_eq!(ceiling, u64::MAX);
+    }
+
+    /// The gate is shared: the primary's `pg_stat_archiver` value is not the only way
+    /// it moves. Segments we fallback-archive ourselves are equally durable in S3, and
+    /// with the primary gone its value freezes -- so ours has to raise the same number,
+    /// and land in `archive.mark` for the next startup to read.
+    #[tokio::test]
+    async fn our_own_archival_raises_the_shared_gate_and_is_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let dm = manager_with(dir.path(), &[1, 2, 3], 48);
+        assert_eq!(dm.shared_state.archived_gate.load(Ordering::Acquire), 0);
+
+        dm.sweep_inner(None, 0x7000, u64::MAX, false).await.unwrap();
+
+        // Segments 1..=3 archived ⇒ durable through the end of 3.
+        let expected = seg(3).start_lsn(16) + 16;
+        assert_eq!(
+            dm.shared_state.archived_gate.load(Ordering::Acquire),
+            expected,
+            "our own uploads must raise the shared gate"
+        );
+        assert_eq!(
+            archive_mark::read(dir.path()).await,
+            Some(expected),
+            "and be readable before the control loop reconnects"
+        );
+    }
+
+    /// The primary's gate must not pull the shared value below what we already know is
+    /// in S3 -- a lower reading is staleness, not a retraction.
+    #[tokio::test]
+    async fn a_lower_primary_gate_does_not_lower_the_shared_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let dm = manager_with(dir.path(), &[1, 2, 3], 48);
+        dm.sweep_inner(None, 0x7000, u64::MAX, false).await.unwrap();
+        let ours = dm.shared_state.archived_gate.load(Ordering::Acquire);
+
+        dm.shared_state
+            .archived_gate
+            .fetch_max(ours / 2, Ordering::Release);
+
+        assert_eq!(dm.shared_state.archived_gate.load(Ordering::Acquire), ours);
     }
 
     #[tokio::test]

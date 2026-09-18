@@ -137,6 +137,7 @@ impl WalProcessor {
             recovery_lsn.unwrap_or(0),
         )?;
 
+        let mut last_timeline: Option<u32> = None;
         // Main receiver loop. Re-connect on disconnections or re-target
         // and invoke the a single session loop
         'session: loop {
@@ -222,6 +223,13 @@ impl WalProcessor {
                     continue 'session;
                 }
             };
+
+            // A gate carried over from a previous timeline reads too high on the new
+            // one, and too high makes the resume floor skip un-archived WAL. Drop it
+            // and let the live values refill it.
+            if last_timeline.replace(timeline) != Some(timeline) {
+                self.shared_state.archived_gate.store(0, Ordering::Release);
+            }
 
             // 5. Re-point the writer to the new timeline
             let mut next_start = start;
