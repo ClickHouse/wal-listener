@@ -46,12 +46,20 @@ pub(crate) async fn run(
         max_retained_bytes,
     ));
 
-    // 2. Install the SIGINT/SIGTERM handler. Receiver loop pools shutdown boolean
+    // 2. Install the signal handlers. SIGINT stops promptly; SIGTERM goes through the
+    //    interlock, so a k8s delete/eviction/drain cannot take the primary's only
+    //    synchronous acker away without the receiver getting the last word.
     let shutdown = Arc::new(AtomicBool::new(false));
-    for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
-        signal_hook::flag::register(sig, shutdown.clone())
-            .with_context(|| format!("register signal handler for {sig}"))?;
-    }
+    signal_hook::flag::register(signal_hook::consts::SIGINT, shutdown.clone())
+        .context("register SIGINT handler")?;
+    let terminating = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, terminating.clone())
+        .context("register SIGTERM handler")?;
+    let interlock = tokio::spawn(admin::hold_shutdown_while_sole_acker(
+        terminating,
+        shutdown.clone(),
+        shared_state.clone(),
+    ));
 
     // 3. Recover position, so upload API can unblock failover even in case of listener restart.
     let recovery_lsn = disk
@@ -102,5 +110,6 @@ pub(crate) async fn run(
     ctrl_loop.abort();
     api.abort();
     admin_api.abort();
+    interlock.abort();
     recv
 }

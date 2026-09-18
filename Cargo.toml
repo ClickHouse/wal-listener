@@ -56,6 +56,9 @@ clap = { version = "4", features = ["derive", "env"] }
 
 [dev-dependencies]
 tempfile = "3"
+# `start_paused` test clocks: the SIGTERM interlock's hold cap is tens of seconds, and
+# a test must not spend them.
+tokio = { version = "1", features = ["test-util"] }
 rcgen = "0.13"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json"] }
 # Test-only `Storage` double (create-if-absent) implements wal-rus's `#[async_trait]` Storage.

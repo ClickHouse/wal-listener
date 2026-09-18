@@ -245,6 +245,71 @@ async fn serve(listener: TcpListener, shared_state: Arc<SharedState>) -> Result<
     }
 }
 
+/// How long SIGTERM may be held while this receiver is the primary's only acker.
+/// A bounded delay, not a veto: it must stay under `terminationGracePeriodSeconds`
+/// so the process still exits cleanly instead of being SIGKILLed mid-write.
+const DEFAULT_SHUTDOWN_HOLD_SECS: u64 = 20;
+const INTERLOCK_POLL: Duration = Duration::from_millis(250);
+
+/// Defer SIGTERM while removing this receiver would stall commits on the primary.
+///
+/// The PodDisruptionBudget and the operator's gate are the real protection; this is
+/// the backstop that fires on **every** removal path — operator delete, eviction,
+/// drain, a human with `kubectl delete pod` — after the decision has already been
+/// made. It holds only for the case that actually costs availability: we are the sole
+/// acker *and* a primary is connected to block. With no primary there are no commits
+/// waiting on us, so there is nothing to protect and we exit immediately.
+pub(crate) async fn hold_shutdown_while_sole_acker(
+    terminating: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    state: Arc<SharedState>,
+) {
+    while !terminating.load(Ordering::Relaxed) {
+        tokio::time::sleep(INTERLOCK_POLL).await;
+    }
+    let hold = Duration::from_secs(
+        std::env::var("WAL_LISTENER_SHUTDOWN_HOLD_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_SHUTDOWN_HOLD_SECS),
+    );
+    let deadline = tokio::time::Instant::now() + hold;
+    let mut held = false;
+    while blocking_commits(&state) {
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(
+                target = "admin_api",
+                "SIGTERM held {}s as sole acker and still sole; shutting down anyway",
+                hold.as_secs()
+            );
+            break;
+        }
+        if !held {
+            held = true;
+            tracing::warn!(
+                target = "admin_api",
+                "SIGTERM deferred: sole synchronous acker, holding up to {}s",
+                hold.as_secs()
+            );
+        }
+        tokio::time::sleep(INTERLOCK_POLL).await;
+    }
+    if held && !blocking_commits(&state) {
+        tracing::info!(
+            target = "admin_api",
+            "peer acker returned; releasing SIGTERM"
+        );
+    }
+    shutdown.store(true, Ordering::Release);
+}
+
+/// Whether going away right now would leave the primary with no synchronous acker.
+/// Only while actually streaming: if the stream is down nothing is waiting on us.
+fn blocking_commits(state: &SharedState) -> bool {
+    state.sole_acker.load(Ordering::Relaxed)
+        && streaming(state, process_ms(), &Thresholds::default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +337,69 @@ mod tests {
         st.fsyncd_lsn.store(5000, Ordering::Release);
         st.archived_gate.store(1000, Ordering::Release);
         st
+    }
+
+    fn state(sole: bool, streaming: bool) -> Arc<SharedState> {
+        let st = Arc::new(SharedState::default());
+        st.sole_acker.store(sole, Ordering::Relaxed);
+        if streaming {
+            st.set_stream_start();
+        }
+        st
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sigterm_is_released_as_soon_as_a_peer_takes_over() {
+        let st = state(true, true);
+        let terminating = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = tokio::spawn(hold_shutdown_while_sole_acker(
+            terminating,
+            shutdown.clone(),
+            st.clone(),
+        ));
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            !shutdown.load(Ordering::Acquire),
+            "must hold while sole acker"
+        );
+
+        st.sole_acker.store(false, Ordering::Relaxed);
+        task.await.unwrap();
+        assert!(
+            shutdown.load(Ordering::Acquire),
+            "released once a peer covers"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sigterm_hold_is_bounded_not_a_veto() {
+        // Still sole acker when the cap expires: exit anyway, so the container is never
+        // SIGKILLed mid-write for want of grace period.
+        let st = state(true, true);
+        let task = tokio::spawn(hold_shutdown_while_sole_acker(
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            st,
+        ));
+        tokio::time::timeout(Duration::from_secs(DEFAULT_SHUTDOWN_HOLD_SECS + 5), task)
+            .await
+            .expect("hold must be capped")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sigterm_is_not_held_without_a_primary() {
+        // Nothing is waiting on our acks, so there is no availability to protect.
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        hold_shutdown_while_sole_acker(
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            shutdown.clone(),
+            state(true, false),
+        )
+        .await;
+        assert!(shutdown.load(Ordering::Acquire));
     }
 
     #[test]
