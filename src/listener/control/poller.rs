@@ -225,26 +225,16 @@ impl PeerStateTracker {
             self.last_peer_lsn = None;
             return self.sole;
         };
-        // A peer at or past our durable frontier is covering the quorum by definition:
-        // there is nothing left for it to advance to. Requiring ADVANCE conflates "the
-        // primary produced no WAL this tick" with "the peer may be dead", and on any
-        // cluster without continuous sub-second writes that is nearly every tick -- the
-        // credit-back counter resets before it can reach PEER_CREDIT_POLLS, so a
-        // receiver that was ever sole acker stays sole acker indefinitely even with a
-        // healthy standby sitting at parity.
-        //
-        // Demotion is unaffected where it matters: a dead peer's LSN freezes while our
-        // frontier keeps advancing, so this stops matching and the time-based rule
-        // below takes over. It does hold when BOTH are frozen -- peer dead and no WAL
-        // arriving -- but with nothing being written there are no commits to stall, and
-        // the disruption gate's availability arm independently requires a connected
-        // primary.
+        // A peer at or past our durable frontier is covering the quorum by definition.
         if lsn >= frontier {
             self.sole = false;
             self.good_polls = 0;
-            self.last_peer_lsn = Some(lsn);
-            self.peer_moved_at_ms = now_ms;
-            self.frontier_at_peer_move = frontier;
+            // Only mark peer LSN moving if it actually moved
+            if self.last_peer_lsn.is_none_or(|p| lsn > p) {
+                self.last_peer_lsn = Some(lsn);
+                self.peer_moved_at_ms = now_ms;
+                self.frontier_at_peer_move = frontier;
+            }
             return self.sole;
         }
 
@@ -344,6 +334,42 @@ mod tests {
         // and it stays credited while the pair sits idle at the same LSN
         assert!(!pl.check_sole_acker(Some(100), 100, 5000));
         assert!(!pl.check_sole_acker(Some(100), 100, 50_000));
+    }
+
+    /// A peer that dies during an idle period is indistinguishable from a healthy one
+    /// while no WAL arrives -- both sit at the LSN we are sitting at. If parity
+    /// refreshed the liveness stamps, the demotion clock would restart on every idle
+    /// tick and the first writes after the idle period would stall for a further full
+    /// staleness window before we noticed. Demotion is the bounded-latency direction,
+    /// so the clock must keep running through the idle.
+    #[test]
+    fn parity_while_idle_does_not_restart_the_demotion_clock() {
+        let mut pl = PeerStateTracker::new(1500);
+        // Peer moves once, then the pair sits idle at the same LSN for a long time.
+        assert!(!pl.check_sole_acker(Some(100), 100, 0));
+        for t in [500, 1000, 5000, 20_000, 60_000] {
+            assert!(
+                !pl.check_sole_acker(Some(100), 100, t),
+                "parity must still credit the peer at t={t}"
+            );
+        }
+        // Writes resume and our frontier passes where the peer froze. The staleness
+        // window elapsed long ago, so demotion is immediate rather than 1500ms away.
+        assert!(
+            pl.check_sole_acker(Some(100), 200, 60_500),
+            "a peer frozen through the idle must demote as soon as we advance past it"
+        );
+    }
+
+    /// The healthy counterpart: a peer that keeps moving does refresh the stamps, so it
+    /// is never demoted for merely having been idle earlier.
+    #[test]
+    fn a_moving_peer_at_parity_keeps_its_liveness_credit() {
+        let mut pl = PeerStateTracker::new(1500);
+        assert!(!pl.check_sole_acker(Some(100), 100, 0));
+        assert!(!pl.check_sole_acker(Some(200), 200, 20_000));
+        // Frontier moves past the peer's last ack, but it advanced recently ⇒ not stale.
+        assert!(!pl.check_sole_acker(Some(200), 300, 20_500));
     }
 
     /// A peer ahead of us (faster standby) is covering just as much.
