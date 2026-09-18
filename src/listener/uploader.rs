@@ -18,7 +18,7 @@ use walrus::pg;
 use walrus::pg::wal::segment::SegmentName;
 use walrus::storage::{DynStorage, PutIfAbsentOutcome};
 
-use super::localstore::{DiskFs, RetainedSeg, archive_mark, upload_mark};
+use super::localstore::{DiskFs, RetainedSeg, upload_mark};
 
 /// The dedicated DR-tail prefix under `WALG_S3_PREFIX`.
 const DR_TAIL_SUBDIR: &str = "dr-tail";
@@ -29,6 +29,7 @@ pub(crate) struct ArchiveOutcome {
     pub uploaded: usize,
     pub skipped: usize,
     pub drained: bool,
+    pub updated_gate: Option<SegmentName>,
 }
 
 /// How a segment object is written: `Overwrite` (DR-tail, last-write-wins) vs
@@ -194,17 +195,11 @@ impl Uploader {
             }
             archived_gate = Some(seg);
         }
-        // Candidates ascend, so the last success is the highest segment now durable in
-        // the main archive — what a restart reads before the poller has a live gate.
-        if let Some(seg) = archived_gate
-            && let Err(e) = archive_mark::write(self.disk.root(), &seg).await
-        {
-            tracing::warn!(target = "sync_replica", "record archived gate: {e:#}");
-        }
         // `drained`: every candidate this pass could see is now durable in the shared
         // archive. A filled batch may have left more behind, and an error definitely did.
         let drained = !failed && uploaded + skipped < max_segments;
         Ok(ArchiveOutcome {
+            updated_gate: archived_gate,
             uploaded,
             skipped,
             drained,
@@ -724,17 +719,24 @@ mod fallback_tests {
     }
 
     #[tokio::test]
-    async fn archiving_records_the_gate_for_the_next_startup() {
+    async fn archiving_reports_the_highest_segment_it_made_durable() {
+        // The uploader reports it; the disk manager is what merges it into the shared
+        // archived gate and persists it. Candidates ascend, so this is the last one.
         let dir = tempfile::tempdir().unwrap();
         let up = uploader_with(dir.path(), &[1, 2, 3]);
-        assert_eq!(archive_mark::read(dir.path(), 16).await, None);
 
-        up.archive_completed_segments(None, 128).await.unwrap();
+        let outcome = up.archive_completed_segments(None, 128).await.unwrap();
+        assert_eq!(outcome.updated_gate, Some(seg(3)));
 
+        let empty = uploader_with(&dir.path().join("none"), &[]);
         assert_eq!(
-            archive_mark::read(dir.path(), 16).await,
-            Some(4 * 16),
-            "the highest segment put into the main archive, as an end LSN"
+            empty
+                .archive_completed_segments(None, 128)
+                .await
+                .unwrap()
+                .updated_gate,
+            None,
+            "nothing archived, nothing to report"
         );
     }
 
