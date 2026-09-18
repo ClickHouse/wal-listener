@@ -11,5 +11,5 @@ pub mod uploader;
 pub(crate) mod test_support;
 
 pub(crate) use service::run;
-pub(crate) use shared_state::{Retarget, SharedState, WAL_SEGMENT_SIZE};
+pub(crate) use shared_state::{Retarget, SharedState, WAL_SEGMENT_SIZE, process_ms_at};
 pub(crate) use uploader::Uploader;

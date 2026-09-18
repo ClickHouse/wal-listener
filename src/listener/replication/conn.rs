@@ -12,6 +12,7 @@
 //! exchange (see [`SyncReplicationConn::do_auth`]).
 
 use std::io::{Read, Write};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,6 +21,7 @@ use postgres_protocol::message::backend::Message;
 use postgres_protocol::message::frontend;
 
 use super::pg_tls_stream::{SyncStream, maybe_upgrade_sync};
+use crate::listener::SharedState;
 use walrus::pg::replication::conn::{PgConfig, error_message, message_kind};
 
 /// Blocking replication connection. Same wire protocol as
@@ -31,12 +33,17 @@ pub(crate) struct SyncReplicationConn {
     /// When the last standby-status update was sent; the [`super::stream`] layer
     /// fires the periodic keepalive off this. `pub(super)` so it can read/reset it.
     pub(super) last_status: Instant,
+    pub(super) shared_state: Arc<SharedState>,
 }
 
 impl SyncReplicationConn {
     /// Replication-mode connection (`replication=true`): connect TCP, negotiate
     /// TLS, send the startup packet, authenticate, and await ReadyForQuery.
-    pub(crate) fn connect(cfg: &PgConfig, read_timeout: Duration) -> Result<Self> {
+    pub(crate) fn connect(
+        cfg: &PgConfig,
+        read_timeout: Duration,
+        shared_state: Arc<SharedState>,
+    ) -> Result<Self> {
         if cfg.host.starts_with('/') {
             bail!(
                 "sync replication connection requires a TCP host, got unix path {}",
@@ -62,6 +69,7 @@ impl SyncReplicationConn {
             rx: BytesMut::with_capacity(64 * 1024),
             tx: BytesMut::with_capacity(8 * 1024),
             last_status: Instant::now(),
+            shared_state,
         };
 
         let params: [(&str, &str); 5] = [
