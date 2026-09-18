@@ -100,6 +100,17 @@ fn allow() -> Verdict {
 /// endpoint answers from the tokio runtime and stays responsive when the tokio-free
 /// receive thread wedges, so the stamp is the only evidence that it is alive.
 pub(crate) fn evaluate(state: &SharedState, now: u64, t: &Thresholds) -> Verdict {
+    let in_flight = state.dr_tail_upload_active.load(Ordering::Acquire);
+    if in_flight > 0 {
+        return Verdict {
+            allowed: false,
+            reasons: vec![format!(
+                "{in_flight} dr-tail upload(s) in flight; the staging dir is the candidate's only source"
+            )],
+            retry_after_s: DEFAULT_RETRY_SECS,
+        };
+    }
+
     // Not streaming covers both "the primary is gone" and "our receive thread
     // wedged", and the gate cannot tell them apart -- nor does it need to. Either way
     // there is nothing to re-stream from, so the staging dir is expendable only once
@@ -378,6 +389,42 @@ mod tests {
             allow(),
             "everything we hold is in the archive: losing the dir costs nothing"
         );
+    }
+
+    /// The headline of this arm: an in-flight upload outranks every other signal,
+    /// including a fully healthy cluster that the availability arm would wave through.
+    #[test]
+    fn an_in_flight_dr_tail_upload_blocks_a_healthy_receiver() {
+        let st = healthy();
+        st.dr_tail_upload_active.store(1, Ordering::Release);
+
+        let v = evaluate(&st, NOW, &thresholds());
+        assert!(!v.allowed);
+        assert!(
+            v.reasons[0].contains("dr-tail upload(s) in flight"),
+            "{:?}",
+            v.reasons
+        );
+    }
+
+    /// The case the durability arm gets wrong on its own. Not streaming and everything
+    /// retained is in the MAIN archive, so that arm says "allowed" -- but the candidate
+    /// replays from `dr-tail/`, which we are still writing out of a staging dir that a
+    /// pod move deletes.
+    #[test]
+    fn an_in_flight_dr_tail_upload_outranks_the_durability_arm() {
+        let st = healthy();
+        st.stream_last_heartbeat_ms
+            .store(NOW - LIVENESS_MAX_MS - 1, Ordering::Release);
+        st.fsyncd_lsn.store(1000, Ordering::Release);
+        st.archived_gate.store(1000, Ordering::Release);
+        assert!(
+            evaluate(&st, NOW, &thresholds()).allowed,
+            "durability arm should allow"
+        );
+
+        st.dr_tail_upload_active.store(1, Ordering::Release);
+        assert!(!evaluate(&st, NOW, &thresholds()).allowed);
     }
 
     #[test]

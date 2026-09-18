@@ -63,6 +63,16 @@ pub(crate) struct SharedState {
     pub archived_gate: AtomicU64,
     /// Timestamp the current replication session started; `0` = never streamed.
     pub stream_up_since_ms: AtomicU64,
+    /// In-flight `POST /v1/upload` requests. Non-zero means a failover is actively
+    /// pulling the tail through us, so the staging dir is load-bearing RIGHT NOW.
+    ///
+    /// Not redundant with the archived gate. The durability arm already blocks a
+    /// failover on its own -- the main archive never takes the in-flight partial, so
+    /// `fsyncd_lsn > archived_gate` while one exists -- but the availability arm never
+    /// consults the archive at all, and `/v1/upload` is served on a healthy stack too.
+    /// This covers that path.
+    /// WRITER: upload route. READER: disruption gate.
+    pub dr_tail_upload_active: AtomicU64,
     /// Timestamp of the last heartbeat from inside the session.
     pub stream_last_heartbeat_ms: AtomicU64,
 }
@@ -99,6 +109,7 @@ impl Default for SharedState {
             stream_up_since_ms: AtomicU64::new(0),
             sole_acker_since_ms: AtomicU64::new(0),
             stream_last_heartbeat_ms: AtomicU64::new(0),
+            dr_tail_upload_active: AtomicU64::new(0),
         }
     }
 }
