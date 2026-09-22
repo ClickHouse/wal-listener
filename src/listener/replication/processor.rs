@@ -231,6 +231,8 @@ impl WalProcessor {
                 self.shared_state.archived_gate.store(0, Ordering::Release);
             }
 
+            self.shared_state.set_stream_start();
+
             // 5. Re-point the writer to the new timeline
             let mut next_start = start;
             writer.reset_for_timeline(timeline, next_start);
@@ -273,7 +275,11 @@ impl WalProcessor {
             self.cfg.user,
             self.cfg.database
         );
-        let mut conn = SyncReplicationConn::connect(&self.cfg, STATUS_UPDATE_INTERVAL)?;
+        let mut conn = SyncReplicationConn::connect(
+            &self.cfg,
+            STATUS_UPDATE_INTERVAL,
+            self.shared_state.clone(),
+        )?;
         conn.create_physical_replication_slot(&self.slot_name)?;
         Ok(conn)
     }

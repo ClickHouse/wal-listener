@@ -1,4 +1,5 @@
 //! CopyBoth WAL stream + the standby-status keepalive protocol.
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -6,6 +7,7 @@ use bytes::Bytes;
 use postgres_protocol::message::backend::Message;
 
 use super::conn::{SyncReplicationConn, is_timeout};
+use crate::listener::process_ms_at;
 use walrus::pg::replication::conn::{error_message, message_kind};
 use walrus::pg::replication::stream::{Frame, build_status_update, decode_frame};
 
@@ -102,6 +104,11 @@ impl SyncReplicationConn {
         let payload = build_status_update(write, flush, flush);
         self.send_copy_data(&payload)?;
         self.last_status = Instant::now();
+        // The liveness heartbeat. A successful status send proves the socket is writable
+        // and the protocol is live.
+        self.shared_state
+            .stream_last_heartbeat_ms
+            .store(process_ms_at(self.last_status), Ordering::Release);
         Ok(())
     }
 }
