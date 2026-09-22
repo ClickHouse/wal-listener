@@ -14,7 +14,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde::Deserialize;
 
 use super::ApiState;
-use crate::listener::{Retarget, SharedState};
+use crate::listener::{SharedState, TargetPrimary};
 use walrus::pg::backup::{format_pg_lsn, parse_pg_lsn};
 
 /// `POST /v1/upload` body. `fromLsn` is the candidate's replay start (the
@@ -44,9 +44,17 @@ pub(super) async fn route(
         (&Method::GET, "/v1/status") => {
             let lsn =
                 format_pg_lsn(state.shared_state.fsyncd_lsn.load(Ordering::Acquire)).to_string();
+            let target = state
+                .shared_state
+                .target_primary
+                .lock()
+                .expect("target mutex");
             json(
                 StatusCode::OK,
-                serde_json::json!({ "lastAcceptedLsn": lsn }),
+                serde_json::json!({
+                    "lastAcceptedLsn": lsn,
+                    "targetPrimary": format!("{}:{}", target.host, target.port),
+                }),
             )
         }
         (&Method::POST, "/v1/upload") => upload(req, &state).await,
@@ -201,13 +209,19 @@ async fn connect(req: Request<Incoming>, state: &ApiState) -> Response<Full<Byte
         .and_then(|p| p.parse().ok())
         .unwrap_or(5432);
 
-    // Re-target the hot path: store the new primary. The tokio-free recv loop
-    // picks it up by polling this slot on its next recv-timeout tick (it can't
-    // await a cross-runtime `Notify`), then breaks the stream and reconnects.
-    *state.shared_state.retarget.lock().expect("retarget mutex") = Some(Retarget {
+    // Publish the new target, then bump the epoch.
+    *state
+        .shared_state
+        .target_primary
+        .lock()
+        .expect("target mutex") = TargetPrimary {
         host: parsed.host,
         port,
-    });
+    };
+    state
+        .shared_state
+        .target_primary_epoch
+        .fetch_add(1, Ordering::AcqRel);
 
     let frontier = state.shared_state.fsyncd_lsn.load(Ordering::Acquire);
     json(
@@ -410,10 +424,16 @@ mod tests {
         assert_eq!(resp.status(), 200);
         let v: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(v["lastAcceptedLsn"], "0/3000");
-        // the re-target was recorded for the hot path to apply
-        let rt = shared_state.retarget.lock().unwrap().clone().unwrap();
+        // The target is published for BOTH loops, and the epoch bumped so each can
+        // tell its own copy is stale.
+        let rt = shared_state.target_primary.lock().unwrap().clone();
         assert_eq!(rt.host, "10.0.0.9");
         assert_eq!(rt.port, 5433);
+        assert_eq!(
+            shared_state.target_primary_epoch.load(Ordering::Acquire),
+            1,
+            "the epoch is what each loop compares against"
+        );
     }
 
     #[tokio::test]
