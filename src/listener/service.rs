@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 
+use super::admin;
 use super::localstore::{DiskFs, DiskManager, archive_mark};
 use super::replication::WalProcessor;
 use super::uploader::Uploader;
@@ -79,6 +80,7 @@ pub(crate) async fn run(
         disk_manager,
     ));
     let api = tokio::spawn(api::serve_api(shared_state.clone(), Some(uploader)));
+    let admin_api = tokio::spawn(admin::serve_admin_api(shared_state.clone()));
 
     // 5. Replication loop — the only part that needs a primary; it retries itself.
     let archive = archive_dir.to_path_buf();
@@ -99,5 +101,6 @@ pub(crate) async fn run(
     // Receiver stopped → tear down the control-plane tasks and propagate its result.
     ctrl_loop.abort();
     api.abort();
+    admin_api.abort();
     recv
 }

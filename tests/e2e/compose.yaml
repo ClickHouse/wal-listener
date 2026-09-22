@@ -166,6 +166,8 @@ services:
       WAL_LISTENER_CONTROL_TLS_KEY: /etc/walg/tls/control.key
       WAL_LISTENER_CONTROL_CLIENT_CA: /etc/walg/tls/ca.crt
       WAL_LISTENER_CONTROL_CLIENT_CN: wal-listener-cp
+      # Admin API: plain HTTP, read-only, separate port from the mTLS control API.
+      WAL_LISTENER_ADMIN_API_PORT: "8445"
       # Small retention budget so the back-pressure / fallback can be tested
       # (128 MiB = 8 segments).
       WAL_LISTENER_MAX_RETAINED_BYTES: "134217728"
@@ -178,6 +180,7 @@ services:
       - certs:/etc/walg/tls:ro
     ports:
       - "8444"
+      - "8445"
 
 volumes:
   certs:
