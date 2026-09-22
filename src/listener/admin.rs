@@ -110,7 +110,7 @@ pub(crate) fn evaluate_shutdown(
     if !streaming {
         let held = state.fsyncd_lsn.load(Ordering::Acquire);
         let archived = state.archived_gate.load(Ordering::Acquire);
-        let archiving = state.archive_backlog_requested.load(Ordering::Acquire);
+        let archiving = state.archive_api_inprogress.load(Ordering::Acquire) > 0;
         if held > archived {
             return ShutdownVerdict::deny(ShutdownDenyReason::UnarchivedWalHeld, 0);
         }
@@ -386,6 +386,25 @@ mod tests {
             evaluate_shutdown(&st, NOW, &thresholds()).reason,
             ShutdownDenyReason::UnarchivedWalHeld
         );
+    }
+
+    #[test]
+    fn an_in_flight_upload_withholds_consent() {
+        // The candidate replays from `dr-tail/`, which we are still writing out of a
+        // staging dir a pod move deletes -- even though the main archive has it all.
+        let st = healthy();
+        st.stream_last_heartbeat_ms
+            .store(LONG_GONE_BEAT, Ordering::Release);
+        st.archived_gate.store(5000, Ordering::Release);
+        assert_eq!(
+            evaluate_shutdown(&st, NOW, &thresholds()),
+            ShutdownVerdict::allow()
+        );
+
+        st.archive_api_inprogress.store(1, Ordering::Release);
+        let v = evaluate_shutdown(&st, NOW, &thresholds());
+        assert!(!v.allowed);
+        assert_eq!(v.reason, ShutdownDenyReason::WalArchiveInProgress, "{v:?}");
     }
 
     #[test]
