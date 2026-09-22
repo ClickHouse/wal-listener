@@ -59,6 +59,8 @@ pub(crate) struct SharedState {
     /// A flag set if archival to the object store is requested. Set during the
     /// dr-tail upload, i.e. as a part of PG primary failover.
     pub archive_backlog_requested: AtomicBool,
+    /// In-flight requested wal archive in progress.
+    pub archive_api_inprogress: AtomicU64,
     /// Highest LSN known durable in the archive by either this listener or the primary.
     pub archived_gate: AtomicU64,
     /// Timestamp the current replication session started; `0` = never streamed.
@@ -95,6 +97,7 @@ impl Default for SharedState {
             ack_ceiling: AtomicU64::new(u64::MAX),
             retarget: Mutex::new(None),
             archive_backlog_requested: AtomicBool::new(false),
+            archive_api_inprogress: AtomicU64::new(0),
             archived_gate: AtomicU64::new(0),
             stream_up_since_ms: AtomicU64::new(0),
             sole_acker_since_ms: AtomicU64::new(0),

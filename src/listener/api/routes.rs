@@ -14,7 +14,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde::Deserialize;
 
 use super::ApiState;
-use crate::listener::Retarget;
+use crate::listener::{Retarget, SharedState};
 use walrus::pg::backup::{format_pg_lsn, parse_pg_lsn};
 
 /// `POST /v1/upload` body. `fromLsn` is the candidate's replay start (the
@@ -56,11 +56,29 @@ pub(super) async fn route(
     Ok(resp)
 }
 
+/// Marks a dr-tail upload as in flight for as long as it is being served.
+/// Uses RAII to track the marker, to avoid handling every return place.
+struct UploadRunningMarker(Arc<SharedState>);
+
+impl UploadRunningMarker {
+    fn new(state: Arc<SharedState>) -> Self {
+        state.archive_api_inprogress.fetch_add(1, Ordering::AcqRel);
+        Self(state)
+    }
+}
+
+impl Drop for UploadRunningMarker {
+    fn drop(&mut self) {
+        self.0.archive_api_inprogress.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Push the retained tail up to `toLsn` to the DR-tail S3 lane and report the
 /// durable+contiguous gate the CP should promote at. `409` when `toLsn` is past
 /// our fsync frontier; `500` when DR-tail S3 isn't configured.
 /// On success sets `archive_backlog_requested` flag to trigger archive upload.
 async fn upload(req: Request<Incoming>, state: &ApiState) -> Response<Full<Bytes>> {
+    let _in_flight = UploadRunningMarker::new(state.shared_state.clone());
     let body = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
         Err(e) => {
