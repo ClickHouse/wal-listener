@@ -1,6 +1,9 @@
 //! The admin API — expected to be cluster-local and invoked by an actor who controls
 //! the lifecycle of the wal-listener.
 //! Served on WAL_LISTENER_ADMIN_API_PORT
+//!
+//! `GET /validate-shutdown` — may this receiver be moved? `GET /metrics` — Prometheus
+//! text for a node-local agent. Plain HTTP: a scraper has no client cert.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -149,6 +152,46 @@ fn json(status: StatusCode, body: serde_json::Value) -> Response<Full<Bytes>> {
         .expect("static response builds")
 }
 
+/// Prometheus text exposition; every value is one atomic read, so a scrape cannot
+/// block the receive path. No labels: one pod is one tenant, so the scraper adds it.
+fn render_metrics(state: &SharedState, now: u64) -> String {
+    // WAL fsynced to local disk; 0 before the first connect.
+    let fsynced_lsn_bytes = state.fsyncd_lsn.load(Ordering::Acquire);
+    // Highest WAL offset durable in object storage, by this receiver or the primary.
+    let archived_lsn_bytes = state.archived_gate.load(Ordering::Acquire);
+    // Time as the primary's only synchronous acker, credited per poller tick.
+    let sole_acker_ms_total = state.sole_acker_ms_total.load(Ordering::Acquire);
+    // The ceiling caps the flush LSN this receiver is willing to report. `u64::MAX`
+    // means no cap, so any other value means back-pressure is engaged.
+    let ceiling = state.ack_ceiling.load(Ordering::Acquire);
+    let back_pressure_engaged = u8::from(ceiling != u64::MAX);
+    // Raw age rather than a liveness flag, so a receiver creeping toward the window
+    // is visible. Absent until the first heartbeat: there is no age to report yet.
+    let beat = state.stream_last_heartbeat_ms.load(Ordering::Acquire);
+    let heartbeat_block = if beat == 0 {
+        String::new()
+    } else {
+        let heartbeat_age_ms = now.saturating_sub(beat);
+        format!(
+            "# TYPE wal_listener_heartbeat_age_ms gauge\n\
+             wal_listener_heartbeat_age_ms {heartbeat_age_ms}\n"
+        )
+    };
+
+    format!(
+        "\
+# TYPE wal_listener_fsynced_lsn_bytes gauge
+wal_listener_fsynced_lsn_bytes {fsynced_lsn_bytes}
+# TYPE wal_listener_archived_lsn_bytes gauge
+wal_listener_archived_lsn_bytes {archived_lsn_bytes}
+# TYPE wal_listener_sole_acker_ms_total counter
+wal_listener_sole_acker_ms_total {sole_acker_ms_total}
+# TYPE wal_listener_back_pressure_engaged gauge
+wal_listener_back_pressure_engaged {back_pressure_engaged}
+{heartbeat_block}"
+    )
+}
+
 async fn route(req: Request<Incoming>, state: Arc<SharedState>) -> Response<Full<Bytes>> {
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/validate-shutdown") => {
@@ -162,6 +205,11 @@ async fn route(req: Request<Incoming>, state: Arc<SharedState>) -> Response<Full
                 }),
             )
         }
+        (&Method::GET, "/metrics") => Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
+            .body(Full::new(Bytes::from(render_metrics(&state, process_ms()))))
+            .expect("static response builds"),
         _ => json(StatusCode::NOT_FOUND, serde_json::json!({})),
     }
 }
@@ -264,6 +312,51 @@ mod tests {
             evaluate_shutdown(&healthy(), NOW, &thresholds()),
             ShutdownVerdict::allow()
         );
+    }
+
+    fn sample(body: &str, name: &str) -> String {
+        body.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("{name} missing in:\n{body}"))
+            .to_string()
+    }
+
+    #[test]
+    fn renders_every_series() {
+        let st = healthy();
+        st.sole_acker_ms_total.store(2_000, Ordering::Release);
+        let body = render_metrics(&st, NOW);
+
+        assert_eq!(sample(&body, "wal_listener_fsynced_lsn_bytes"), "5000");
+        assert_eq!(sample(&body, "wal_listener_archived_lsn_bytes"), "1000");
+        assert_eq!(sample(&body, "wal_listener_sole_acker_ms_total"), "2000");
+        assert_eq!(sample(&body, "wal_listener_back_pressure_engaged"), "0");
+        assert_eq!(sample(&body, "wal_listener_heartbeat_age_ms"), "100");
+        assert_eq!(body.matches("# TYPE ").count(), 5, "a series went missing");
+        assert!(body.ends_with("wal_listener_heartbeat_age_ms 100\n"));
+    }
+
+    /// An age needs a heartbeat: reporting 0 would claim one just arrived.
+    #[test]
+    fn heartbeat_age_is_absent_until_the_first_heartbeat() {
+        let st = healthy();
+        st.stream_last_heartbeat_ms.store(0, Ordering::Release);
+        let body = render_metrics(&st, NOW);
+        assert!(!body.contains("heartbeat_age"));
+        assert_eq!(body.matches("# TYPE ").count(), 4);
+    }
+
+    /// `u64::MAX` is a sentinel, not a measurement; 1.8e19 must never reach the wire.
+    #[test]
+    fn back_pressure_renders_as_a_flag() {
+        let st = healthy();
+        let body = render_metrics(&st, NOW);
+        assert_eq!(sample(&body, "wal_listener_back_pressure_engaged"), "0");
+        assert!(!body.contains("18446744073709551615"));
+
+        st.ack_ceiling.store(4096, Ordering::Release);
+        let body = render_metrics(&st, NOW);
+        assert_eq!(sample(&body, "wal_listener_back_pressure_engaged"), "1");
     }
 
     #[test]

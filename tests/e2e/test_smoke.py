@@ -56,6 +56,37 @@ def test_minio_supports_conditional_put(s3):
     assert s3.get_object(Bucket="walg", Key=key)["Body"].read() == b"first"
 
 
+def _sample(body: str, name: str) -> float:
+    """The value of one Prometheus sample line."""
+    for line in body.splitlines():
+        if line.startswith(f"{name} "):
+            return float(line.split(" ", 1)[1])
+    raise AssertionError(f"{name} has no sample in:\n{body}")
+
+
+def test_admin_metrics_expose_receiver_state(primary, admin):
+    """The scrape target: Prometheus text on the admin port."""
+    primary.execute("CREATE TABLE IF NOT EXISTS m (i int)")
+    primary.execute("INSERT INTO m SELECT generate_series(1, 20000)")
+
+    r = admin.get("/metrics")
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"].startswith("text/plain"), r.headers
+
+    for name in (
+        "wal_listener_fsynced_lsn_bytes",
+        "wal_listener_archived_lsn_bytes",
+        "wal_listener_sole_acker_ms_total",
+        "wal_listener_back_pressure_engaged",
+        "wal_listener_heartbeat_age_ms",
+    ):
+        assert f"# TYPE {name} " in r.text, f"{name} missing from /metrics:\n{r.text}"
+
+    assert _sample(r.text, "wal_listener_fsynced_lsn_bytes") > 0
+    # Streaming, so the heartbeat is well inside the 50s liveness window.
+    assert _sample(r.text, "wal_listener_heartbeat_age_ms") < 50_000
+
+
 def test_control_status_frontier_advances(primary, control):
     before = frontier(control)
     primary.execute("CREATE TABLE IF NOT EXISTS churn (i int, pad text)")
