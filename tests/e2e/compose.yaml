@@ -19,11 +19,7 @@ x-s3-env:
   WALG_S3_PREFIX: s3://walg/cluster
 
 services:
-  # RustFS, not MinIO: MinIO withdrew its public images in Sept 2026 and quay.io now
-  # 401s for every tag, old releases included. Same replacement and pinned version the
-  # data-plane team moved to (data-plane-application#42330). The service keeps the name
-  # `minio` so the fault-injection tests that stop and start it by name are unaffected.
-  # The bucket is created by the harness now; there is no CLI in this image.
+  # RustFS: MinIO's images are gone; only viable stand-in. Name kept for the tests.
   minio:
     image: rustfs/rustfs:1.0.0
     environment:
