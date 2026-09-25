@@ -19,44 +19,34 @@ x-s3-env:
   WALG_S3_PREFIX: s3://walg/cluster
 
 services:
+  # RustFS, not MinIO: MinIO withdrew its public images in Sept 2026 and quay.io now
+  # 401s for every tag, old releases included. Same replacement and pinned version the
+  # data-plane team moved to (data-plane-application#42330). The service keeps the name
+  # `minio` so the fault-injection tests that stop and start it by name are unaffected.
+  # The bucket is created by the harness now; there is no CLI in this image.
   minio:
-    # Docker Hub no longer serves minio/*; quay.io is MinIO's own registry. Must be a
-    # release that passes the Phase-0 conditional-PUT gate.
-    image: quay.io/minio/minio:latest
-    command: server /data --console-address :9001
+    image: rustfs/rustfs:1.0.0
     environment:
-      MINIO_ROOT_USER: walg
-      MINIO_ROOT_PASSWORD: walg-secret
+      RUSTFS_ACCESS_KEY: walg
+      RUSTFS_SECRET_KEY: walg-secret
+      RUSTFS_VOLUMES: /data
     # Ephemeral host ports (conftest resolves them) — this box/CI runners already use
     # 5432/5433/9000, so fixed publishing collides.
     ports:
       - "9000"
+    # Readiness is "the endpoint answers": an unauthenticated root request is a 403,
+    # which is still an answer, so curl without -f is the check.
     healthcheck:
-      test: [ "CMD", "mc", "ready", "local" ]
+      test: [ "CMD-SHELL", "curl -s -o /dev/null http://127.0.0.1:9000/" ]
       interval: 3s
       timeout: 3s
       retries: 20
 
-  # One-shot: create the archive bucket, then exit. Gates the primary's archiver.
-  minio-init:
-    image: quay.io/minio/mc:latest
-    depends_on:
-      minio:
-        condition: service_healthy
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        mc alias set local http://minio:9000 walg walg-secret &&
-        mc mb --ignore-existing local/walg &&
-        echo "bucket ready"
-    restart: "no"
-
   primary:
     image: walg-e2e/pg:test
     depends_on:
-      minio-init:
-        condition: service_completed_successfully
+      minio:
+        condition: service_healthy
     environment:
       <<: *s3-env
       POSTGRES_USER: postgres
@@ -150,8 +140,8 @@ services:
     depends_on:
       primary:
         condition: service_healthy
-      minio-init:
-        condition: service_completed_successfully
+      minio:
+        condition: service_healthy
       cert-init:
         condition: service_completed_successfully
     environment:

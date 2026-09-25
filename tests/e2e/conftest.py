@@ -37,6 +37,32 @@ def _run(cmd, **kw):
     return subprocess.run(cmd, check=True, **kw)
 
 
+def _s3_client(stack):
+    return boto3.client(
+        "s3",
+        endpoint_url=f"http://{stack.minio}:9000",
+        aws_access_key_id="walg",
+        aws_secret_access_key="walg-secret",
+        region_name="us-east-1",
+        config=BotoConfig(s3={"addressing_style": "path"}),
+    )
+
+
+def _ensure_bucket(stack, timeout=90):
+    """Create the archive bucket, retrying while the object store comes up."""
+    deadline = time.time() + timeout
+    while True:
+        try:
+            _s3_client(stack).create_bucket(Bucket=S3_BUCKET)
+            return
+        except Exception as e:  # noqa: BLE001 — not listening yet, or already created
+            if "BucketAlreadyOwnedByYou" in str(e) or "BucketAlreadyExists" in str(e):
+                return
+            if time.time() > deadline:
+                raise
+            time.sleep(1)
+
+
 @pytest.fixture(scope="session")
 def images(tmp_path_factory):
     """Build the E2E images once. The receiver is the PRODUCTION docker/Dockerfile image
@@ -205,12 +231,15 @@ def stack(images):
     try:
         _run([*compose, "up", "-d"])
         s = Stack(compose)
+        # RustFS starts with no buckets and ships no CLI, so the harness creates the
+        # archive bucket that the one-shot `mc mb` container used to.
+        _ensure_bucket(s)
         _wait_for_ready(s)
         yield s
     finally:
         # Dump every service's logs on the way out — invaluable when startup/a scenario
         # fails (e.g. primary initdb, standby basebackup, receiver connect).
-        for svc in ("primary", "standby", "receiver", "minio-init"):
+        for svc in ("primary", "standby", "receiver", "minio"):
             print(f"\n----- {svc} logs -----", flush=True)
             subprocess.run([*compose, "logs", "--no-color", svc], check=False)
         _run([*compose, "down", "-v", "--remove-orphans"])
@@ -296,14 +325,7 @@ def standby(stack):
 
 @pytest.fixture
 def s3(stack):
-    return boto3.client(
-        "s3",
-        endpoint_url=f"http://{stack.minio}:9000",
-        aws_access_key_id="walg",
-        aws_secret_access_key="walg-secret",
-        region_name="us-east-1",
-        config=BotoConfig(s3={"addressing_style": "path"}),
-    )
+    return _s3_client(stack)
 
 
 class _MtlsAdapter(HTTPAdapter):
