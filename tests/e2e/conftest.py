@@ -29,12 +29,41 @@ CERT_SEED_IMAGE = "walg-e2e/cert-seed:test"
 PG_IMAGE = "walg-e2e/pg:test"
 
 S3_BUCKET = "walg"
+# Compose still calls the object store `minio`: the fault-injection tests stop and
+# start it by that name.
+S3_SERVICE = "minio"
 S3_PREFIX = "cluster"  # WALG_S3_PREFIX = s3://walg/cluster
 
 
 def _run(cmd, **kw):
     print("+", " ".join(map(str, cmd)), flush=True)
     return subprocess.run(cmd, check=True, **kw)
+
+
+def _s3_client(stack):
+    return boto3.client(
+        "s3",
+        endpoint_url=f"http://{stack.s3}:9000",
+        aws_access_key_id="walg",
+        aws_secret_access_key="walg-secret",
+        region_name="us-east-1",
+        config=BotoConfig(s3={"addressing_style": "path"}),
+    )
+
+
+def _ensure_bucket(stack, timeout=90):
+    """Create the archive bucket, retrying while the object store comes up."""
+    deadline = time.time() + timeout
+    while True:
+        try:
+            _s3_client(stack).create_bucket(Bucket=S3_BUCKET)
+            return
+        except Exception as e:  # noqa: BLE001 — not listening yet, or already created
+            if "BucketAlreadyOwnedByYou" in str(e) or "BucketAlreadyExists" in str(e):
+                return
+            if time.time() > deadline:
+                raise
+            time.sleep(1)
 
 
 @pytest.fixture(scope="session")
@@ -92,8 +121,8 @@ class Stack:
         return _container_ip(self.compose, "standby")
 
     @property
-    def minio(self) -> str:
-        return _container_ip(self.compose, "minio")
+    def s3(self) -> str:
+        return _container_ip(self.compose, S3_SERVICE)
 
     @property
     def receiver(self) -> str:
@@ -205,12 +234,13 @@ def stack(images):
     try:
         _run([*compose, "up", "-d"])
         s = Stack(compose)
+        _ensure_bucket(s)
         _wait_for_ready(s)
         yield s
     finally:
         # Dump every service's logs on the way out — invaluable when startup/a scenario
         # fails (e.g. primary initdb, standby basebackup, receiver connect).
-        for svc in ("primary", "standby", "receiver", "minio-init"):
+        for svc in ("primary", "standby", "receiver", "minio"):
             print(f"\n----- {svc} logs -----", flush=True)
             subprocess.run([*compose, "logs", "--no-color", svc], check=False)
         _run([*compose, "down", "-v", "--remove-orphans"])
@@ -296,14 +326,7 @@ def standby(stack):
 
 @pytest.fixture
 def s3(stack):
-    return boto3.client(
-        "s3",
-        endpoint_url=f"http://{stack.minio}:9000",
-        aws_access_key_id="walg",
-        aws_secret_access_key="walg-secret",
-        region_name="us-east-1",
-        config=BotoConfig(s3={"addressing_style": "path"}),
-    )
+    return _s3_client(stack)
 
 
 class _MtlsAdapter(HTTPAdapter):
