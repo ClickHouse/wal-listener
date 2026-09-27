@@ -15,8 +15,10 @@ path = "src/main.rs"
 [dependencies]
 # wal-rus (crate `walrus`): S3 client + storage, config (Settings/Vars), the
 # replication protocol (conn/stream/tls), WAL segment + LSN helpers, compression.
-# Published on crates.io; the required items are public as of 0.2.2.
-walrus = { package = "wal-rus", version = "0.2.2" }
+# Published on crates.io. 0.3.6 is the first release carrying GCS
+# metadata-server auth, so a GCE/GKE node's own service account is used when
+# GOOGLE_APPLICATION_CREDENTIALS is unset.
+walrus = { package = "wal-rus", version = "0.3.6" }
 
 # Versions mirror wal-rus so shared types (rustls, postgres-protocol, hyper, …)
 # resolve to a single copy and unify across the crate boundary.
