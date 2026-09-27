@@ -7,9 +7,12 @@
 #
 # ENV (required):
 #   WAL_LISTENER_PRIMARY_HOST, WAL_LISTENER_PRIMARY_USER, WAL_LISTENER_SLOT_NAME
-#   WALG_S3_PREFIX  — the receiver's archive + dr-tail storage (enforced below)
+#   Exactly one of WALG_S3_PREFIX / WALG_GS_PREFIX — the receiver's archive +
+#     dr-tail storage (enforced below).
 #   S3 auth: AWS_REGION + either AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY or an
 #     instance/IRSA role (read by walrus / the AWS SDK, unchanged).
+#   GCS auth: GOOGLE_APPLICATION_CREDENTIALS, or leave it unset on GCE/GKE to use
+#     the node's own service account via the metadata server.
 # ENV (optional):
 #   WAL_LISTENER_PRIMARY_PORT (5432), WAL_LISTENER_PRIMARY_DB (postgres),
 #   WAL_LISTENER_APPLICATION_NAME (defaults to the slot name),
@@ -17,7 +20,8 @@
 #   WAL_LISTENER_MAX_RETAINED_BYTES (10 GiB; the back-pressure budget),
 #   WAL_LISTENER_CONTROL_PORT (8444),
 #   WALG_LOG_LEVEL (NORMAL),
-#   AWS_ENDPOINT / AWS_S3_FORCE_PATH_STYLE (non-AWS S3; read by walrus directly).
+#   AWS_ENDPOINT / AWS_S3_FORCE_PATH_STYLE (non-AWS S3; read by walrus directly),
+#   WALG_GS_ENDPOINT (fake-gcs-server; read by walrus directly).
 #
 # Mounted (ro) under /etc/walg/tls (from a K8s Secret):
 #   Replication mTLS (required; checked below): client.crt, client.key, server-ca.crt —
@@ -62,14 +66,21 @@ case "${WALG_LOG_LEVEL:-NORMAL}" in
   *) export WALG_LOG_LEVEL="info" ;;
 esac
 
-# S3 storage env (WALG_S3_PREFIX, AWS_REGION, AWS_ENDPOINT, AWS_S3_FORCE_PATH_STYLE,
-# credentials) passes through unchanged: walrus reads those names directly (AWS_ENDPOINT
-# and AWS_S3_FORCE_PATH_STYLE included), so no translation is needed here.
+# Object-store env passes through unchanged: walrus resolves these names from the
+# process env itself, so nothing here needs translating.
+#   S3  — WALG_S3_PREFIX, AWS_REGION, AWS_ENDPOINT, AWS_S3_FORCE_PATH_STYLE, credentials
+#   GCS — WALG_GS_PREFIX, GOOGLE_APPLICATION_CREDENTIALS, WALG_GS_ENDPOINT
+# On GCE/GKE, leaving GOOGLE_APPLICATION_CREDENTIALS unset is the supported keyless
+# setup: walrus mints the token from the metadata server, i.e. the node's attached
+# service account, so no key file has to be mounted (needs wal-rus >= 0.3.6).
 
-# WALG_S3_PREFIX is the receiver's primary storage now (detect_storage bails
-# without it); fail fast with a clear message rather than a cryptic startup error.
-if [ -z "${WALG_S3_PREFIX:-}" ]; then
-  log "FATAL: WALG_S3_PREFIX is required (the receiver's archive + dr-tail storage)"
+# The receiver needs one object store for its archive + dr-tail.
+if [ -n "${WALG_S3_PREFIX:-}" ] && [ -n "${WALG_GS_PREFIX:-}" ]; then
+  log "FATAL: set only one of WALG_S3_PREFIX / WALG_GS_PREFIX (walrus would pick S3)"
+  exit 1
+fi
+if [ -z "${WALG_S3_PREFIX:-}" ] && [ -z "${WALG_GS_PREFIX:-}" ]; then
+  log "FATAL: one of WALG_S3_PREFIX / WALG_GS_PREFIX is required (the receiver's archive + dr-tail storage)"
   exit 1
 fi
 
@@ -78,6 +89,11 @@ mkdir -p "$PARTIAL_DIR"
 # 4) Hand off to wal-listener as PID 1 ---------------------------------------
 log "primary=$PGHOST:$PGPORT slot=$WAL_LISTENER_SLOT_NAME partial_dir=$PARTIAL_DIR"
 log "control_port=${WAL_LISTENER_CONTROL_PORT:-<disabled>} log=$WALG_LOG_LEVEL"
-log "s3_prefix=${WALG_S3_PREFIX:-<none>} s3_endpoint=${AWS_ENDPOINT_URL:-${AWS_ENDPOINT:-<default>}}"
+if [ -n "${WALG_S3_PREFIX:-}" ]; then
+  log "storage=s3 prefix=$WALG_S3_PREFIX endpoint=${AWS_ENDPOINT_URL:-${AWS_ENDPOINT:-<default>}}"
+else
+  log "storage=gcs prefix=$WALG_GS_PREFIX endpoint=${WALG_GS_ENDPOINT:-<default>}" \
+      "credentials=${GOOGLE_APPLICATION_CREDENTIALS:-<node identity>}"
+fi
 
 exec /usr/bin/wal-listener

@@ -20,7 +20,7 @@ use walrus::storage::{DynStorage, PutIfAbsentOutcome};
 
 use super::localstore::{DiskFs, RetainedSeg, upload_mark};
 
-/// The dedicated DR-tail prefix under `WALG_S3_PREFIX`.
+/// The dedicated DR-tail prefix under the configured object-store prefix.
 const DR_TAIL_SUBDIR: &str = "dr-tail";
 
 /// Result of one fallback-archival pass. `drained` = no candidate was left behind.

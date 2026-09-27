@@ -81,9 +81,9 @@ impl Drop for UploadRunningMarker {
     }
 }
 
-/// Push the retained tail up to `toLsn` to the DR-tail S3 lane and report the
+/// Push the retained tail up to `toLsn` to the DR-tail lane and report the
 /// durable+contiguous gate the CP should promote at. `409` when `toLsn` is past
-/// our fsync frontier; `500` when DR-tail S3 isn't configured.
+/// our fsync frontier; `500` when the DR-tail store isn't configured.
 /// On success sets `archive_backlog_requested` flag to trigger archive upload.
 async fn upload(req: Request<Incoming>, state: &ApiState) -> Response<Full<Bytes>> {
     let _in_flight = UploadRunningMarker::new(state.shared_state.clone());
