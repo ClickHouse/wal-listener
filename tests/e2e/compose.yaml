@@ -30,10 +30,8 @@ services:
     # 5432/5433/9000, so fixed publishing collides.
     ports:
       - "9000"
-    # Readiness is "the endpoint answers": an unauthenticated root request is a 403,
-    # which is still an answer, so curl without -f is the check.
     healthcheck:
-      test: [ "CMD-SHELL", "curl -s -o /dev/null http://127.0.0.1:9000/" ]
+      test: [ "CMD-SHELL", "curl -fsS -o /dev/null http://127.0.0.1:9000/health" ]
       interval: 3s
       timeout: 3s
       retries: 20

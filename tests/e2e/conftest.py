@@ -29,6 +29,9 @@ CERT_SEED_IMAGE = "walg-e2e/cert-seed:test"
 PG_IMAGE = "walg-e2e/pg:test"
 
 S3_BUCKET = "walg"
+# Compose still calls the object store `minio`: the fault-injection tests stop and
+# start it by that name.
+S3_SERVICE = "minio"
 S3_PREFIX = "cluster"  # WALG_S3_PREFIX = s3://walg/cluster
 
 
@@ -40,7 +43,7 @@ def _run(cmd, **kw):
 def _s3_client(stack):
     return boto3.client(
         "s3",
-        endpoint_url=f"http://{stack.minio}:9000",
+        endpoint_url=f"http://{stack.s3}:9000",
         aws_access_key_id="walg",
         aws_secret_access_key="walg-secret",
         region_name="us-east-1",
@@ -118,8 +121,8 @@ class Stack:
         return _container_ip(self.compose, "standby")
 
     @property
-    def minio(self) -> str:
-        return _container_ip(self.compose, "minio")
+    def s3(self) -> str:
+        return _container_ip(self.compose, S3_SERVICE)
 
     @property
     def receiver(self) -> str:
@@ -231,8 +234,6 @@ def stack(images):
     try:
         _run([*compose, "up", "-d"])
         s = Stack(compose)
-        # RustFS starts with no buckets and ships no CLI, so the harness creates the
-        # archive bucket that the one-shot `mc mb` container used to.
         _ensure_bucket(s)
         _wait_for_ready(s)
         yield s
