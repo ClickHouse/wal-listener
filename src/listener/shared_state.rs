@@ -49,6 +49,11 @@ pub(crate) struct SharedState {
     /// Timestamp when the `sole_acker` last changed, either direction; `0` = never
     /// observed.
     pub sole_acker_since_ms: AtomicU64,
+    /// Cumulative ms spent as sole acker, credited every poller tick so a reader gets
+    /// a whole number from one load. WRITER: poller.
+    pub sole_acker_ms_total: AtomicU64,
+    /// When the total above was last credited; `0` = never. WRITER: poller.
+    pub sole_acker_acct_ms: AtomicU64,
     /// Max flush the hot path may advertise (back-pressure). `u64::MAX` = no cap.
     /// WRITER: disk manager sweep. READER: hot path `status_lsns`
     pub ack_ceiling: AtomicU64,
@@ -73,10 +78,22 @@ pub(crate) struct SharedState {
 impl SharedState {
     /// Publish `sole_acker` state, update the set moment.
     pub(crate) fn set_sole_acker(&self, sole: bool) -> bool {
+        self.set_sole_acker_at(sole, process_ms())
+    }
+
+    /// Clock injected so tests can drive it, like `check_sole_acker`. The poller calls
+    /// this every tick, so crediting the elapsed interval here keeps the exported total
+    /// to one atomic that a scrape always reads whole.
+    pub(crate) fn set_sole_acker_at(&self, sole: bool, now: u64) -> bool {
         let prev = self.sole_acker.swap(sole, Ordering::Relaxed);
-        if prev != sole || self.sole_acker_since_ms.load(Ordering::Acquire) == 0 {
-            self.sole_acker_since_ms
-                .store(process_ms(), Ordering::Release);
+        let last = self.sole_acker_acct_ms.swap(now, Ordering::AcqRel);
+        if prev && last != 0 {
+            self.sole_acker_ms_total
+                .fetch_add(now.saturating_sub(last), Ordering::AcqRel);
+        }
+        let since = self.sole_acker_since_ms.load(Ordering::Acquire);
+        if prev != sole || since == 0 {
+            self.sole_acker_since_ms.store(now, Ordering::Release);
         }
         prev
     }
@@ -106,6 +123,8 @@ impl Default for SharedState {
             archived_gate: AtomicU64::new(0),
             stream_up_since_ms: AtomicU64::new(0),
             sole_acker_since_ms: AtomicU64::new(0),
+            sole_acker_ms_total: AtomicU64::new(0),
+            sole_acker_acct_ms: AtomicU64::new(0),
             stream_last_heartbeat_ms: AtomicU64::new(0),
         }
     }
@@ -171,5 +190,44 @@ mod tests {
             "seeding the heartbeat is what makes a fresh session read as running \
              before its first iteration"
         );
+    }
+
+    fn total(st: &SharedState) -> u64 {
+        st.sole_acker_ms_total.load(Ordering::Acquire)
+    }
+
+    /// Every tick credits only what elapsed since the previous one, so repeated
+    /// verdicts cannot double count and a gap between ticks is not lost.
+    #[test]
+    fn each_tick_credits_the_elapsed_sole_acker_interval() {
+        let st = SharedState::default();
+        st.set_sole_acker_at(true, 1_000);
+        assert_eq!(total(&st), 0, "nothing has elapsed yet");
+        st.set_sole_acker_at(true, 1_500);
+        assert_eq!(total(&st), 500);
+        st.set_sole_acker_at(false, 2_000);
+        assert_eq!(
+            total(&st),
+            1_000,
+            "the interval that just ended is credited"
+        );
+        st.set_sole_acker_at(false, 9_999);
+        assert_eq!(total(&st), 1_000, "and stops accruing with a peer covering");
+    }
+
+    #[test]
+    fn the_sole_acker_total_never_decreases_across_a_flip() {
+        let st = SharedState::default();
+        st.set_sole_acker_at(true, 1_000);
+        st.set_sole_acker_at(false, 3_000);
+        let first = total(&st);
+        st.set_sole_acker_at(true, 4_000);
+        assert_eq!(
+            total(&st),
+            first,
+            "re-entering sole-acker starts from the total"
+        );
+        st.set_sole_acker_at(false, 4_500);
+        assert_eq!(total(&st), first + 500);
     }
 }
