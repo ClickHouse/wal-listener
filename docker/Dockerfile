@@ -43,4 +43,7 @@ USER wallistener
 # bypassed, e.g. the E2E receiver).
 ENV MALLOC_ARENA_MAX=1
 
+# No ANSI colour: logs go verbatim to loghouse, where escape codes break search.
+ENV NO_COLOR=1
+
 ENTRYPOINT ["/usr/local/bin/wal-receive-entrypoint"]
