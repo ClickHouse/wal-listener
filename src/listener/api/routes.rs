@@ -145,7 +145,7 @@ async fn upload(req: Request<Incoming>, state: &ApiState) -> Response<Full<Bytes
         return json(
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({
-                "error": "dr-tail S3 delivery not configured: set WALG_S3_PREFIX (+ AWS creds) on the receiver"
+                "error": "dr-tail delivery not configured: set WALG_S3_PREFIX or WALG_GS_PREFIX on the receiver"
             }),
         );
     };
