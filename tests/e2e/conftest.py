@@ -70,7 +70,7 @@ def _ensure_bucket(stack, timeout=90):
 def images(tmp_path_factory):
     """Build the E2E images once. The receiver is the PRODUCTION docker/Dockerfile image
     (tagged `receiver-base`) plus a procps overlay for the crash test — so it runs the
-    real entrypoint.sh; walrus 0.2.2 is a crates.io lib dep, no wal-rus checkout needed.
+    real entrypoint.sh; walrus 0.3.7 is a crates.io lib dep, no wal-rus checkout needed.
     The pg image installs the matching walrus CLI from crates.io. `cert-seed` carries the
     test PKI for the compose cert-init service to seed the receiver's cert volume."""
     # Generate the test PKI (idempotent). cert-seed bakes it (this daemon can't

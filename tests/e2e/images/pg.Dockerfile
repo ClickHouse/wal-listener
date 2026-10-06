@@ -1,6 +1,7 @@
 # PostgreSQL 18 + the walrus CLI, for the E2E primary/standby (archive_command /
-# restore_command). The walrus CLI is installed from crates.io (wal-rus 0.2.2) — the
-# same version the receiver links as a lib dep — so the E2E needs no wal-rus checkout.
+# restore_command). The walrus CLI is installed from crates.io (wal-rus 0.3.7) — the
+# same version the receiver links as a lib dep, so both writers of the archive agree on
+# object layout — and the E2E needs no wal-rus checkout.
 # The receiver image is NOT built here: the E2E reuses the production docker/Dockerfile
 # for it (a procps overlay lives in receiver.Dockerfile).
 
@@ -10,7 +11,7 @@ FROM rust:1-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake clang libclang-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
-RUN cargo install wal-rus --version 0.2.2 --bin walrus --root /usr/local
+RUN cargo install wal-rus --version 0.3.7 --bin walrus --root /usr/local
 
 # ---- pg: PostgreSQL 18 + the walrus archiver (archive_command / restore_command) ----
 FROM postgres:18-bookworm AS pg
