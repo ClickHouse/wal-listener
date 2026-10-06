@@ -59,10 +59,14 @@ environment — there are no positional arguments. Run these steps:
   ```sh
   export WAL_LISTENER_SLOT_NAME=walg_sync WAL_LISTENER_PARTIAL_DIR=/var/lib/walg/partials
   ```
-- **Configure the S3 archive + DR-tail destination:**
+- **Configure the object store archive + DR-tail destination:**
   ```sh
+  # S3
   export WALG_S3_PREFIX=s3://my-bucket/cluster
   export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=us-east-1
+  # GCS — empty GOOGLE_APPLICATION_CREDENTIALS to use VM/Node identity.
+  export WALG_GS_PREFIX=gs://my-bucket/cluster
+  export GOOGLE_APPLICATION_CREDENTIALS=
   ```
 - **(Optional) enable the mTLS control API, retention budget, log level:**
   ```sh

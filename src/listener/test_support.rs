@@ -1,5 +1,5 @@
-//! Test-only `Storage` double with create-if-absent. wal-rus 0.2.2's `FsStorage`
-//! no longer implements `put_if_absent` (production uses S3, which does), so the
+//! Test-only `Storage` double with create-if-absent. wal-rus's `FsStorage`
+//! does not implement `put_if_absent` (production uses S3, which does), so the
 //! fallback-archival tests wrap it with this override.
 
 use std::path::PathBuf;

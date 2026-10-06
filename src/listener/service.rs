@@ -38,9 +38,9 @@ pub(crate) async fn run(
     let seg_size = WAL_SEGMENT_SIZE;
     segment::set_wal_segment_size(seg_size);
 
-    let uploader_storage = settings
-        .build_storage()
-        .context("build S3 storage for the WAL receiver (WALG_S3_PREFIX required)")?;
+    let uploader_storage = settings.build_storage().context(
+        "build object storage for the WAL receiver (WALG_S3_PREFIX or WALG_GS_PREFIX required)",
+    )?;
     let disk = DiskFs::new(archive_dir.to_path_buf(), seg_size);
     let uploader = Arc::new(Uploader::new(
         uploader_storage,
