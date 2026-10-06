@@ -3,7 +3,8 @@
 //! Served on WAL_LISTENER_ADMIN_API_PORT
 //!
 //! `GET /validate-shutdown` — may this receiver be moved? `GET /metrics` — Prometheus
-//! text for a node-local agent. Plain HTTP: a scraper has no client cert.
+//! text for a node-local agent. `GET /healthz`, `GET /readyz` — kubelet's liveness and
+//! readiness probes. Plain HTTP: neither a scraper nor kubelet has a client cert.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -100,6 +101,14 @@ fn wait_for_stable_ms(now: u64, since: u64, t: &StabilityThresholds) -> Option<u
     }
     let age = now.saturating_sub(since);
     (age < t.stable_ms).then(|| t.stable_ms - age)
+}
+
+/// Ready: a status update went out within the liveness window. The session-start seed
+/// equals `stream_up_since_ms` and doesn't count: a failing session reseeds it every retry.
+fn is_ready(state: &SharedState, now: u64) -> bool {
+    let beat = state.stream_last_heartbeat_ms.load(Ordering::Acquire);
+    let up = state.stream_up_since_ms.load(Ordering::Acquire);
+    beat > up && now.saturating_sub(beat) <= LIVENESS_MAX_MS
 }
 
 /// Decide whether this receiver may be moved or gracefully terminated.
@@ -204,6 +213,18 @@ async fn route(req: Request<Incoming>, state: Arc<SharedState>) -> Response<Full
                     "retryAfterSeconds": v.retry_after_s,
                 }),
             )
+        }
+        // Liveness: answering proves the runtime (poller, disk manager, APIs) is up.
+        (&Method::GET, "/healthz") => json(StatusCode::OK, serde_json::json!({})),
+        // Readiness only, never liveness: the stream is down by design in a failover.
+        (&Method::GET, "/readyz") => {
+            let ready = is_ready(&state, process_ms());
+            let status = if ready {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            json(status, serde_json::json!({}))
         }
         (&Method::GET, "/metrics") => Response::builder()
             .status(StatusCode::OK)
@@ -517,5 +538,30 @@ mod tests {
             evaluate_shutdown(&st, NOW, &thresholds()),
             ShutdownVerdict::allow()
         );
+    }
+
+    #[test]
+    fn readiness_shares_the_liveness_window() {
+        let st = healthy();
+        st.stream_last_heartbeat_ms
+            .store(NOW - LIVENESS_MAX_MS, Ordering::Release);
+        assert!(
+            is_ready(&st, NOW),
+            "the edge counts, as for /validate-shutdown"
+        );
+        st.stream_last_heartbeat_ms
+            .store(NOW - LIVENESS_MAX_MS - 1, Ordering::Release);
+        assert!(!is_ready(&st, NOW));
+    }
+
+    /// A primary that accepts the connection but fails the session reseeds the
+    /// heartbeat on every 2s retry; that must not read as ready.
+    #[test]
+    fn a_session_start_seed_is_not_ready() {
+        let st = healthy();
+        st.stream_up_since_ms.store(NOW - 100, Ordering::Release);
+        st.stream_last_heartbeat_ms
+            .store(NOW - 100, Ordering::Release);
+        assert!(!is_ready(&st, NOW));
     }
 }
