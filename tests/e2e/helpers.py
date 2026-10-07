@@ -34,8 +34,10 @@ def frontier(control) -> int:
     return lsn_to_int(r.json()["lastAcceptedLsn"])
 
 
-def sole_acker_state(receiver_logs: str) -> str | None:
+def sole_acker_state(receiver_logs: str) -> str:
     """The receiver's latest sole-acker verdict parsed from its logs
-    ("sole_acker X -> Y"): 'true', 'false', or None if it never logged a transition."""
+    ("sole_acker X -> Y"): 'true' or 'false'. The poller starts in batch mode and logs
+    only on a change, so no transition means 'false' — e.g. the standby was already
+    streaming at the receiver's first poll."""
     transitions = re.findall(r"sole_acker \w+ -> (\w+)", receiver_logs)
-    return transitions[-1] if transitions else None
+    return transitions[-1] if transitions else "false"
