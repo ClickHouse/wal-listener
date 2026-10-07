@@ -143,23 +143,3 @@ def test_cold_start_with_no_primary_binds_and_advertises_no_frontier(stack, cont
         assert r.json()["lastAcceptedLsn"] == "0/0"
     finally:
         _restore(stack)
-
-
-def test_losing_the_primary_drops_readiness_but_not_liveness(stack, admin):
-    """kubelet's view of a failover: NotReady once the heartbeat leaves the 50s window,
-    but still live — a liveness restart here would cut the DR-tail upload."""
-    def ready():
-        return admin.get("/readyz").status_code
-
-    assert wait(lambda: ready() == 200, timeout=30), "not ready before the fault"
-    try:
-        stack.stop("primary")
-        assert wait(lambda: ready() == 503, timeout=90), (
-            "still ready long after the primary went away"
-        )
-        assert admin.get("/healthz").status_code == 200, (
-            "liveness must hold with the primary down"
-        )
-    finally:
-        _restore(stack)
-    assert wait(lambda: ready() == 200, timeout=60), "not ready again once streaming resumed"

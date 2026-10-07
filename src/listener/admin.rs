@@ -3,8 +3,8 @@
 //! Served on WAL_LISTENER_ADMIN_API_PORT
 //!
 //! `GET /validate-shutdown` — may this receiver be moved? `GET /metrics` — Prometheus
-//! text for a node-local agent. `GET /healthz`, `GET /readyz` — kubelet's liveness and
-//! readiness probes. Plain HTTP: neither a scraper nor kubelet has a client cert.
+//! text for a node-local agent. `GET /healthz` — kubelet's probes. Plain HTTP: neither
+//! a scraper nor kubelet has a client cert.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -214,18 +214,8 @@ async fn route(req: Request<Incoming>, state: Arc<SharedState>) -> Response<Full
                 }),
             )
         }
-        // Liveness: answering proves the runtime (poller, disk manager, APIs) is up.
+        // If this answers, the poller, disk manager and APIs are running.
         (&Method::GET, "/healthz") => json(StatusCode::OK, serde_json::json!({})),
-        // Readiness only, never liveness: the stream is down by design in a failover.
-        (&Method::GET, "/readyz") => {
-            let ready = is_streaming(&state, process_ms(), LIVENESS_MAX_MS);
-            let status = if ready {
-                StatusCode::OK
-            } else {
-                StatusCode::SERVICE_UNAVAILABLE
-            };
-            json(status, serde_json::json!({}))
-        }
         (&Method::GET, "/metrics") => Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
