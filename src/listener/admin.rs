@@ -103,12 +103,12 @@ fn wait_for_stable_ms(now: u64, since: u64, t: &StabilityThresholds) -> Option<u
     (age < t.stable_ms).then(|| t.stable_ms - age)
 }
 
-/// Ready: a status update went out within the liveness window. The session-start seed
-/// equals `stream_up_since_ms` and doesn't count: a failing session reseeds it every retry.
-fn is_ready(state: &SharedState, now: u64) -> bool {
+/// Streaming: we sent the primary a status update within the window.
+/// A new session alone doesn't count; a failing one restarts every 2s.
+fn is_streaming(state: &SharedState, now: u64, liveness_max_ms: u64) -> bool {
     let beat = state.stream_last_heartbeat_ms.load(Ordering::Acquire);
     let up = state.stream_up_since_ms.load(Ordering::Acquire);
-    beat > up && now.saturating_sub(beat) <= LIVENESS_MAX_MS
+    beat > up && now.saturating_sub(beat) <= liveness_max_ms
 }
 
 /// Decide whether this receiver may be moved or gracefully terminated.
@@ -118,7 +118,7 @@ pub(crate) fn evaluate_shutdown(
     t: &StabilityThresholds,
 ) -> ShutdownVerdict {
     let beat = state.stream_last_heartbeat_ms.load(Ordering::Acquire);
-    let streaming = beat != 0 && now.saturating_sub(beat) <= t.liveness_max_ms;
+    let streaming = is_streaming(state, now, t.liveness_max_ms);
     if !streaming {
         let held = state.fsyncd_lsn.load(Ordering::Acquire);
         let archived = state.archived_gate.load(Ordering::Acquire);
@@ -218,7 +218,7 @@ async fn route(req: Request<Incoming>, state: Arc<SharedState>) -> Response<Full
         (&Method::GET, "/healthz") => json(StatusCode::OK, serde_json::json!({})),
         // Readiness only, never liveness: the stream is down by design in a failover.
         (&Method::GET, "/readyz") => {
-            let ready = is_ready(&state, process_ms());
+            let ready = is_streaming(&state, process_ms(), LIVENESS_MAX_MS);
             let status = if ready {
                 StatusCode::OK
             } else {
@@ -541,27 +541,23 @@ mod tests {
     }
 
     #[test]
-    fn readiness_shares_the_liveness_window() {
+    fn streaming_includes_the_window_edge() {
         let st = healthy();
         st.stream_last_heartbeat_ms
             .store(NOW - LIVENESS_MAX_MS, Ordering::Release);
-        assert!(
-            is_ready(&st, NOW),
-            "the edge counts, as for /validate-shutdown"
-        );
+        assert!(is_streaming(&st, NOW, LIVENESS_MAX_MS));
         st.stream_last_heartbeat_ms
             .store(NOW - LIVENESS_MAX_MS - 1, Ordering::Release);
-        assert!(!is_ready(&st, NOW));
+        assert!(!is_streaming(&st, NOW, LIVENESS_MAX_MS));
     }
 
-    /// A primary that accepts the connection but fails the session reseeds the
-    /// heartbeat on every 2s retry; that must not read as ready.
+    /// A failing session restarts every 2s; a restart alone isn't streaming.
     #[test]
-    fn a_session_start_seed_is_not_ready() {
+    fn a_session_start_alone_is_not_streaming() {
         let st = healthy();
         st.stream_up_since_ms.store(NOW - 100, Ordering::Release);
         st.stream_last_heartbeat_ms
             .store(NOW - 100, Ordering::Release);
-        assert!(!is_ready(&st, NOW));
+        assert!(!is_streaming(&st, NOW, LIVENESS_MAX_MS));
     }
 }
