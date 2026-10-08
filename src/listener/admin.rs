@@ -3,7 +3,8 @@
 //! Served on WAL_LISTENER_ADMIN_API_PORT
 //!
 //! `GET /validate-shutdown` — may this receiver be moved? `GET /metrics` — Prometheus
-//! text for a node-local agent. Plain HTTP: a scraper has no client cert.
+//! text for a node-local agent. `GET /healthz` — kubelet's probes. Plain HTTP: neither
+//! a scraper nor kubelet has a client cert.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -102,6 +103,14 @@ fn wait_for_stable_ms(now: u64, since: u64, t: &StabilityThresholds) -> Option<u
     (age < t.stable_ms).then(|| t.stable_ms - age)
 }
 
+/// Streaming: we sent the primary a status update within the window.
+/// A new session alone doesn't count; a failing one restarts every 2s.
+fn is_streaming(state: &SharedState, now: u64, liveness_max_ms: u64) -> bool {
+    let beat = state.stream_last_heartbeat_ms.load(Ordering::Acquire);
+    let up = state.stream_up_since_ms.load(Ordering::Acquire);
+    beat > up && now.saturating_sub(beat) <= liveness_max_ms
+}
+
 /// Decide whether this receiver may be moved or gracefully terminated.
 pub(crate) fn evaluate_shutdown(
     state: &SharedState,
@@ -109,7 +118,7 @@ pub(crate) fn evaluate_shutdown(
     t: &StabilityThresholds,
 ) -> ShutdownVerdict {
     let beat = state.stream_last_heartbeat_ms.load(Ordering::Acquire);
-    let streaming = beat != 0 && now.saturating_sub(beat) <= t.liveness_max_ms;
+    let streaming = is_streaming(state, now, t.liveness_max_ms);
     if !streaming {
         let held = state.fsyncd_lsn.load(Ordering::Acquire);
         let archived = state.archived_gate.load(Ordering::Acquire);
@@ -205,6 +214,8 @@ async fn route(req: Request<Incoming>, state: Arc<SharedState>) -> Response<Full
                 }),
             )
         }
+        // If this answers, the poller, disk manager and APIs are running.
+        (&Method::GET, "/healthz") => json(StatusCode::OK, serde_json::json!({})),
         (&Method::GET, "/metrics") => Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
@@ -517,5 +528,26 @@ mod tests {
             evaluate_shutdown(&st, NOW, &thresholds()),
             ShutdownVerdict::allow()
         );
+    }
+
+    #[test]
+    fn streaming_includes_the_window_edge() {
+        let st = healthy();
+        st.stream_last_heartbeat_ms
+            .store(NOW - LIVENESS_MAX_MS, Ordering::Release);
+        assert!(is_streaming(&st, NOW, LIVENESS_MAX_MS));
+        st.stream_last_heartbeat_ms
+            .store(NOW - LIVENESS_MAX_MS - 1, Ordering::Release);
+        assert!(!is_streaming(&st, NOW, LIVENESS_MAX_MS));
+    }
+
+    /// A failing session restarts every 2s; a restart alone isn't streaming.
+    #[test]
+    fn a_session_start_alone_is_not_streaming() {
+        let st = healthy();
+        st.stream_up_since_ms.store(NOW - 100, Ordering::Release);
+        st.stream_last_heartbeat_ms
+            .store(NOW - 100, Ordering::Release);
+        assert!(!is_streaming(&st, NOW, LIVENESS_MAX_MS));
     }
 }
