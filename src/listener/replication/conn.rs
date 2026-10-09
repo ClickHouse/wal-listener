@@ -12,6 +12,7 @@
 //! exchange (see [`SyncReplicationConn::do_auth`]).
 
 use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,8 @@ use postgres_protocol::message::frontend;
 use super::pg_tls_stream::{SyncStream, maybe_upgrade_sync};
 use crate::listener::SharedState;
 use walrus::pg::replication::conn::{PgConfig, error_message, message_kind};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Blocking replication connection. Same wire protocol as
 /// [`walrus::pg::replication::conn::ReplicationConn`], driven over a `std::net` socket.
@@ -51,8 +54,7 @@ impl SyncReplicationConn {
             );
         }
         let addr = format!("{}:{}", cfg.host, cfg.port);
-        let raw =
-            std::net::TcpStream::connect(&addr).with_context(|| format!("connect to {addr}"))?;
+        let raw = connect_tcp(&addr).with_context(|| format!("connect to {addr}"))?;
         let (socket, _tls) = maybe_upgrade_sync(raw, &cfg.host, cfg.sslmode, &cfg.tls)
             .with_context(|| format!("tls negotiation against {addr}"))?;
         // Disable Nagle so the small status ack every commit blocks on isn't
@@ -248,4 +250,29 @@ pub(super) fn is_timeout(e: &std::io::Error) -> bool {
         e.kind(),
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
     )
+}
+
+/// TCP connect to `addr` ("host:port"), trying each resolved address in turn.
+fn connect_tcp(addr: &str) -> std::io::Result<TcpStream> {
+    let mut last_err = None;
+    for a in addr.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| std::io::Error::other(format!("{addr} resolved to no addresses"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_gives_up_quickly_on_a_silent_host() {
+        let start = Instant::now();
+        assert!(connect_tcp("192.0.2.1:5432").is_err());
+        assert!(start.elapsed() < CONNECT_TIMEOUT * 3);
+    }
 }
