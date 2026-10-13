@@ -82,8 +82,8 @@ mod tests {
         clear(dir.path()).unwrap(); // and so is clearing twice
     }
 
-    /// The control plane re-points a listener by rolling it with the new primary in
-    /// its config when `/v1/connect` fails, so that restart must not stay sealed.
+    /// After a failover the control plane writes the new primary into the config, so
+    /// a restart from then on must not stay sealed.
     #[test]
     fn a_restart_at_a_new_primary_drops_the_stale_seal() {
         let dir = tempfile::tempdir().unwrap();

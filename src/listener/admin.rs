@@ -69,6 +69,9 @@ pub(crate) enum ShutdownDenyReason {
     UnarchivedWalHeld,
     // The archive is currently uploading the WAL backlog, so we cannot move until it finishes
     WalArchiveInProgress,
+    /// Sealed for a failover. The seal is kept on this node's disk, so a pod moved
+    /// elsewhere would start unsealed and could ack the old primary again.
+    Sealed,
 }
 
 impl ShutdownVerdict {
@@ -117,6 +120,9 @@ pub(crate) fn evaluate_shutdown(
     now: u64,
     t: &StabilityThresholds,
 ) -> ShutdownVerdict {
+    if state.sealed.load(Ordering::Acquire) {
+        return ShutdownVerdict::deny(ShutdownDenyReason::Sealed, 0);
+    }
     let beat = state.stream_last_heartbeat_ms.load(Ordering::Acquire);
     let streaming = is_streaming(state, now, t.liveness_max_ms);
     if !streaming {
@@ -447,6 +453,28 @@ mod tests {
             "a value we have never seen change proves nothing"
         );
         assert_eq!(v.reason, ShutdownDenyReason::SoleSyncAckerRecent, "{v:?}");
+    }
+
+    #[test]
+    fn a_sealed_listener_must_not_move() {
+        // Sealed after its tail was uploaded: nothing unarchived, not streaming. That
+        // would normally allow a move, but the seal lives on this node only.
+        let st = healthy();
+        st.stream_last_heartbeat_ms
+            .store(LONG_GONE_BEAT, Ordering::Release);
+        st.archived_gate.store(5000, Ordering::Release);
+        st.sealed.store(true, Ordering::Release);
+
+        let v = evaluate_shutdown(&st, NOW, &thresholds());
+        assert!(!v.allowed);
+        assert_eq!(v.reason, ShutdownDenyReason::Sealed, "{v:?}");
+
+        st.sealed.store(false, Ordering::Release);
+        assert_eq!(
+            evaluate_shutdown(&st, NOW, &thresholds()),
+            ShutdownVerdict::allow(),
+            "connect ends the seal, and the move is allowed again"
+        );
     }
 
     #[test]

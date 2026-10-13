@@ -26,7 +26,7 @@ def _streaming(conn) -> bool:
     ).fetchone() is not None
 
 
-def test_seal_stops_acks_survives_a_restart_and_connect_resumes(stack, primary, control, s3):
+def test_seal_stops_acks_survives_a_restart_and_connect_resumes(stack, primary, control, s3, admin):
     primary.execute("CREATE TABLE seal_probe (n bigint PRIMARY KEY)")
 
     # A client committing as fast as the quorum allows; every completed commit is an ack.
@@ -67,6 +67,11 @@ def test_seal_stops_acks_survives_a_restart_and_connect_resumes(stack, primary, 
     assert up.status_code == 200, up.text
     assert up.json()["pushedThroughLsn"] == sealed_lsn, up.json()
     assert s3.list_objects_v2(Bucket="walg", Prefix="cluster/dr-tail/").get("KeyCount", 0) >= 1
+
+    # Everything is archived and nothing streams, yet it must not be moved: the seal is
+    # only on this node.
+    v = admin.get("/validate-shutdown").json()
+    assert v["allowed"] is False and v["reason"] == "sealed", v
 
     # 3. A restart stays sealed: no reconnect to the old primary, no acks.
     restarts = stack.restart_count("receiver")
