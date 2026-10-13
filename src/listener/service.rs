@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result};
 
 use super::admin;
-use super::localstore::{DiskFs, DiskManager, archive_mark};
+use super::localstore::{DiskFs, DiskManager, archive_mark, seal_mark};
 use super::replication::WalProcessor;
 use super::uploader::Uploader;
 use super::{SharedState, WAL_SEGMENT_SIZE, api, control};
@@ -69,6 +69,17 @@ pub(crate) async fn run(
     shared_state
         .fsyncd_lsn
         .store(recovery_lsn.unwrap_or(0), Ordering::Release);
+    // Sealed against this primary before the restart: stay sealed until /v1/connect
+    // re-points us.
+    if seal_mark::holds(archive_dir, &pg_config.host, pg_config.port)
+        .context("read the seal marker")?
+    {
+        shared_state.sealed.store(true, Ordering::Release);
+        tracing::info!(
+            target = "wal_receive",
+            "starting sealed: not streaming until /v1/connect"
+        );
+    }
     let archived_lsn = archive_mark::read(archive_dir).await;
     shared_state
         .archived_gate
@@ -87,7 +98,11 @@ pub(crate) async fn run(
         pg_config.clone(),
         disk_manager,
     ));
-    let api = tokio::spawn(api::serve_api(shared_state.clone(), Some(uploader)));
+    let api = tokio::spawn(api::serve_api(
+        shared_state.clone(),
+        Some(uploader),
+        archive_dir.to_path_buf(),
+    ));
     let admin_api = tokio::spawn(admin::serve_admin_api(shared_state.clone()));
 
     // 5. Replication loop — the only part that needs a primary; it retries itself.

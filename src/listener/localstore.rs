@@ -14,11 +14,13 @@
 //!   the controller poller; all its fs access goes through [`DiskFs`].
 //! - [`recovery_mark`] — watermark file tracking the latest locally fsync'd LSN
 //! - [`upload_mark`] — watermark file tracking the latest S3 uploaded LSN
+//! - [`seal_mark`] — marker that keeps a sealed listener sealed across a restart
 
 pub(crate) mod archive_mark;
 pub(crate) mod disk_manager;
 pub(crate) mod fs;
 pub(crate) mod recovery_mark;
+pub(crate) mod seal_mark;
 pub(crate) mod segment_writer;
 pub(crate) mod upload_mark;
 

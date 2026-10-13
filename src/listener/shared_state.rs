@@ -62,6 +62,12 @@ pub(crate) struct SharedState {
     /// Bumped on every replacement of `target_primary`, so each loop can notice its copy is
     /// stale with an atomic load instead of taking the lock on its hot path.
     pub target_primary_epoch: AtomicU64,
+    /// Set by `POST /v1/seal`, cleared by `POST /v1/connect`. While set, the hot path
+    /// streams from no one, so nothing is acked past the frontier the seal reported.
+    pub sealed: AtomicBool,
+    /// Set by the hot path once a seal has taken effect: no session open, partial
+    /// finalized. `/v1/seal` answers only after this, so its frontier is final.
+    pub seal_applied: AtomicBool,
     /// A flag set if archival to the object store is requested. Set during the
     /// dr-tail upload, i.e. as a part of PG primary failover.
     pub archive_backlog_requested: AtomicBool,
@@ -118,6 +124,8 @@ impl Default for SharedState {
                 port: 0,
             }),
             target_primary_epoch: AtomicU64::new(0),
+            sealed: AtomicBool::new(false),
+            seal_applied: AtomicBool::new(false),
             archive_backlog_requested: AtomicBool::new(false),
             archive_api_inprogress: AtomicU64::new(0),
             archived_gate: AtomicU64::new(0),

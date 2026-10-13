@@ -90,6 +90,7 @@ fn record_batch_stats(frames: u64, sole_acker: bool) {
 enum SessionEnd {
     Shutdown,
     Retarget,
+    Sealed,
 }
 
 pub(crate) struct WalProcessor {
@@ -150,6 +151,16 @@ impl WalProcessor {
                 break 'session;
             }
 
+            // Sealed: no session is open and the partial is finalized, so the seal is
+            // in effect. Wait for /v1/connect instead of reconnecting.
+            if self.sealed() {
+                self.shared_state
+                    .seal_applied
+                    .store(true, Ordering::Release);
+                self.sleep_interruptible(RECONNECT_BACKOFF);
+                continue 'session;
+            }
+
             // 1. Apply a pending re-target (failover) to the connect params.
             if self.target_changed() {
                 let epoch = self
@@ -182,6 +193,9 @@ impl WalProcessor {
                     continue 'session;
                 }
             };
+            if self.sealed() {
+                continue 'session; // sealed while connecting: drop it unused
+            }
 
             // 3. Resolve where to stream from: our own durable position wins whenever
             //    we have one. Only a receiver holding nothing asks the primary, once —
@@ -261,6 +275,12 @@ impl WalProcessor {
                 Ok(SessionEnd::Retarget) => {
                     tracing::info!(target = "wal_receive", "connect: re-target requested")
                 }
+                Ok(SessionEnd::Sealed) => {
+                    tracing::info!(
+                        target = "wal_receive",
+                        "sealed: stream dropped, no more acks"
+                    )
+                }
                 Err(e) => tracing::warn!(
                     target = "wal_receive",
                     "stream session ended: {e:#}; reconnecting"
@@ -336,6 +356,9 @@ impl WalProcessor {
                         tracing::info!(target = "wal_receive", "shutdown signal received");
                         return Ok(SessionEnd::Shutdown);
                     }
+                    if self.sealed() {
+                        return Ok(SessionEnd::Sealed);
+                    }
                     if self.target_changed() {
                         tracing::info!(target = "wal_receive", "re-target pending; ending session");
                         return Ok(SessionEnd::Retarget);
@@ -376,6 +399,11 @@ impl WalProcessor {
 
                     // Fsync batch and report receive/flush LSN
                     writer.sync(&self.shared_state.fsyncd_lsn)?;
+                    // Sealed mid-batch: end the session here, not at the next quiet
+                    // moment, so a busy primary can't keep the seal waiting.
+                    if self.sealed() {
+                        return Ok(SessionEnd::Sealed);
+                    }
                     let (write, flush) = self.status_lsns(writer);
                     conn.report_durable(write, flush)?;
 
@@ -461,6 +489,11 @@ impl WalProcessor {
             }
             std::thread::sleep(Duration::from_millis(50).min(deadline - Instant::now()));
         }
+    }
+
+    /// Whether `/v1/seal` has asked this listener to stop streaming.
+    fn sealed(&self) -> bool {
+        self.shared_state.sealed.load(Ordering::Acquire)
     }
 
     /// Whether a SIGINT/SIGTERM has been observed.

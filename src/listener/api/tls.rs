@@ -382,6 +382,7 @@ mod tests {
         let state = Arc::new(ApiState {
             shared_state,
             uploader: None,
+            dir: tempfile::tempdir().unwrap().keep(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

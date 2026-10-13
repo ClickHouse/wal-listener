@@ -2,11 +2,13 @@
 //!
 //! Endpoints (base `/v1`): `GET /v1/status` (the CP's promote gate),
 //! `POST /v1/upload` (push the retained tail to the DR-tail S3 lane — see
-//! [`crate::listener::uploader`]), and `POST /v1/connect` (re-target the receiver
-//! hot path at a primary without a restart).
+//! [`crate::listener::uploader`]), `POST /v1/connect` (re-target the receiver
+//! hot path at a primary without a restart), and `POST /v1/seal` (stop acking,
+//! so a failover decides on a frontier that can't move).
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
@@ -14,6 +16,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde::Deserialize;
 
 use super::ApiState;
+use crate::listener::localstore::seal_mark;
 use crate::listener::{SharedState, TargetPrimary};
 use walrus::pg::backup::{format_pg_lsn, parse_pg_lsn};
 
@@ -27,6 +30,10 @@ struct UploadReq {
     #[serde(rename = "toLsn")]
     to_lsn: String,
 }
+
+/// How long `/v1/seal` waits for the hot path to leave its session. A quiet stream
+/// notices within its 10s read timeout.
+const SEAL_WAIT: Duration = Duration::from_secs(15);
 
 /// `POST /v1/connect` body: the primary the receiver should stream from.
 #[derive(Deserialize)]
@@ -54,11 +61,13 @@ pub(super) async fn route(
                 serde_json::json!({
                     "lastAcceptedLsn": lsn,
                     "targetPrimary": format!("{}:{}", target.host, target.port),
+                    "sealed": state.shared_state.sealed.load(Ordering::Acquire),
                 }),
             )
         }
         (&Method::POST, "/v1/upload") => upload(req, &state).await,
         (&Method::POST, "/v1/connect") => connect(req, &state).await,
+        (&Method::POST, "/v1/seal") => seal_within(&state, SEAL_WAIT).await,
         _ => json(StatusCode::NOT_FOUND, serde_json::json!({})),
     };
     Ok(resp)
@@ -209,6 +218,19 @@ async fn connect(req: Request<Incoming>, state: &ApiState) -> Response<Full<Byte
         .and_then(|p| p.parse().ok())
         .unwrap_or(5432);
 
+    // Re-pointing ends a seal: forget it on disk first, then in memory.
+    if let Err(e) = seal_mark::clear(&state.dir) {
+        return json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": format!("clear seal: {e:#}") }),
+        );
+    }
+    state
+        .shared_state
+        .seal_applied
+        .store(false, Ordering::Release);
+    state.shared_state.sealed.store(false, Ordering::Release);
+
     // Publish the new target, then bump the epoch.
     *state
         .shared_state
@@ -230,6 +252,55 @@ async fn connect(req: Request<Incoming>, state: &ApiState) -> Response<Full<Byte
     )
 }
 
+/// Stop streaming and report the final frontier. Once this answers 200, nothing more
+/// is acked until `POST /v1/connect` re-points the listener. Safe to repeat.
+/// `503` if the hot path hasn't left its session yet: the seal still holds, retry.
+async fn seal_within(state: &ApiState, wait: Duration) -> Response<Full<Bytes>> {
+    let shared = &state.shared_state;
+    // Fence in memory first; the marker only keeps a restart sealed.
+    shared.sealed.store(true, Ordering::Release);
+    let dir = state.dir.clone();
+    let primary = shared.target_primary.lock().unwrap().clone();
+    match tokio::task::spawn_blocking(move || seal_mark::write(&dir, &primary.host, primary.port))
+        .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return seal_error(format!("persist seal: {e:#}")),
+        Err(e) => return seal_error(format!("persist seal: {e}")),
+    }
+
+    let deadline = Instant::now() + wait;
+    while !shared.seal_applied.load(Ordering::Acquire) {
+        if Instant::now() >= deadline {
+            return json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({ "error": "stream still open; retry" }),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let frontier = shared.fsyncd_lsn.load(Ordering::Acquire);
+    tracing::info!(
+        target = "sync_replica_api",
+        "sealed at {}",
+        format_pg_lsn(frontier)
+    );
+    json(
+        StatusCode::OK,
+        serde_json::json!({
+            "sealed": true,
+            "lastAcceptedLsn": format_pg_lsn(frontier).to_string(),
+        }),
+    )
+}
+
+fn seal_error(error: String) -> Response<Full<Bytes>> {
+    json(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        serde_json::json!({ "error": error }),
+    )
+}
+
 fn json(status: StatusCode, body: serde_json::Value) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
@@ -246,6 +317,11 @@ mod tests {
     use std::sync::atomic::Ordering;
     use tokio::net::TcpListener;
 
+    /// A WAL dir for one test; kept so the seal marker outlives the helper.
+    fn scratch_dir() -> std::path::PathBuf {
+        tempfile::tempdir().unwrap().keep()
+    }
+
     async fn serve_state(state: Arc<ApiState>) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -260,6 +336,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state,
             uploader: None,
+            dir: scratch_dir(),
         }))
         .await;
 
@@ -278,6 +355,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: Arc::new(SharedState::default()),
             uploader: None,
+            dir: scratch_dir(),
         }))
         .await;
         let status = reqwest::get(format!("http://{addr}/nope"))
@@ -294,6 +372,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state,
             uploader: None,
+            dir: scratch_dir(),
         }))
         .await;
         let resp = reqwest::Client::new()
@@ -314,6 +393,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: shared_state.clone(),
             uploader: None, // dr-tail S3 disabled
+            dir: scratch_dir(),
         }))
         .await;
         let resp = reqwest::Client::new()
@@ -369,6 +449,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: shared_state.clone(),
             uploader: Some(uploader),
+            dir: scratch_dir(),
         }))
         .await;
 
@@ -395,6 +476,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: Arc::new(SharedState::default()),
             uploader: None,
+            dir: scratch_dir(),
         }))
         .await;
         let resp = reqwest::Client::new()
@@ -413,6 +495,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: shared_state.clone(),
             uploader: None,
+            dir: scratch_dir(),
         }))
         .await;
         let resp = reqwest::Client::new()
@@ -441,6 +524,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: Arc::new(SharedState::default()),
             uploader: None,
+            dir: scratch_dir(),
         }))
         .await;
         let resp = reqwest::Client::new()
@@ -450,5 +534,121 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), 400);
+    }
+    async fn post(addr: std::net::SocketAddr, path: &str, body: &str) -> reqwest::Response {
+        reqwest::Client::new()
+            .post(format!("http://{addr}{path}"))
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn seal_waits_for_the_hot_path_then_reports_a_final_frontier() {
+        let shared_state = Arc::new(SharedState::default());
+        shared_state.fsyncd_lsn.store(0x5000, Ordering::Release);
+        *shared_state.target_primary.lock().unwrap() = crate::listener::TargetPrimary {
+            host: "10.0.0.1".into(),
+            port: 5432,
+        };
+        let dir = scratch_dir();
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state: shared_state.clone(),
+            uploader: None,
+            dir: dir.clone(),
+        }))
+        .await;
+
+        // Stand in for the hot path: it leaves its session a moment after the seal.
+        let hot_path = shared_state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(
+                hot_path.sealed.load(Ordering::Acquire),
+                "fenced before waiting"
+            );
+            hot_path.fsyncd_lsn.store(0x5100, Ordering::Release); // its last batch
+            hot_path.seal_applied.store(true, Ordering::Release);
+        });
+
+        let resp = post(addr, "/v1/seal", "").await;
+        assert_eq!(resp.status(), 200);
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["sealed"], true);
+        assert_eq!(
+            v["lastAcceptedLsn"], "0/5100",
+            "the frontier is read after the session ended, so it counts the last batch"
+        );
+        assert!(
+            crate::listener::localstore::seal_mark::holds(&dir, "10.0.0.1", 5432).unwrap(),
+            "the marker names the primary it sealed against"
+        );
+
+        // Repeating it answers at once with the same frontier.
+        let v: serde_json::Value = post(addr, "/v1/seal", "").await.json().await.unwrap();
+        assert_eq!(v["lastAcceptedLsn"], "0/5100");
+    }
+
+    #[tokio::test]
+    async fn seal_503_while_the_stream_stays_open_but_the_fence_holds() {
+        let shared_state = Arc::new(SharedState::default());
+        let state = ApiState {
+            shared_state: shared_state.clone(),
+            uploader: None,
+            dir: scratch_dir(),
+        };
+        let resp = super::seal_within(&state, std::time::Duration::from_millis(100)).await;
+        assert_eq!(resp.status(), 503);
+        assert!(
+            shared_state.sealed.load(Ordering::Acquire),
+            "a timeout must not undo the fence"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_ends_a_seal_and_retargets() {
+        let shared_state = Arc::new(SharedState::default());
+        shared_state.sealed.store(true, Ordering::Release);
+        shared_state.seal_applied.store(true, Ordering::Release);
+        let dir = scratch_dir();
+        crate::listener::localstore::seal_mark::write(&dir, "10.0.0.1", 5432).unwrap();
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state: shared_state.clone(),
+            uploader: None,
+            dir: dir.clone(),
+        }))
+        .await;
+
+        let resp = post(addr, "/v1/connect", r#"{"host":"10.0.0.7"}"#).await;
+        assert_eq!(resp.status(), 200);
+        assert!(!shared_state.sealed.load(Ordering::Acquire));
+        assert!(!shared_state.seal_applied.load(Ordering::Acquire));
+        assert!(!crate::listener::localstore::seal_mark::holds(&dir, "10.0.0.1", 5432).unwrap());
+        assert_eq!(shared_state.target_primary.lock().unwrap().host, "10.0.0.7");
+        assert_eq!(shared_state.target_primary_epoch.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn status_reports_whether_the_listener_is_sealed() {
+        let shared_state = Arc::new(SharedState::default());
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state: shared_state.clone(),
+            uploader: None,
+            dir: scratch_dir(),
+        }))
+        .await;
+        let status = |addr| async move {
+            let v: serde_json::Value = reqwest::get(format!("http://{addr}/v1/status"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            v["sealed"].clone()
+        };
+        assert_eq!(status(addr).await, false);
+        shared_state.sealed.store(true, Ordering::Release);
+        assert_eq!(status(addr).await, true);
     }
 }
