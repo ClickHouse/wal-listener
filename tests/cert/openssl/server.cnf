@@ -5,6 +5,9 @@
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature, keyEncipherment
 extendedKeyUsage = serverAuth
+# Python 3.13+ rejects a cert that doesn't name the key that signed it.
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
 subjectAltName = @alt_names
 
 [alt_names]
