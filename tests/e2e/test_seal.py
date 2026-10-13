@@ -84,3 +84,21 @@ def test_seal_stops_acks_survives_a_restart_and_connect_resumes(stack, primary, 
     assert wait(lambda: _streaming(primary), timeout=60)
     assert wait(lambda: len(acked) > acked_at_seal + 10, timeout=60), "acks did not resume"
     stop.set()
+
+
+def test_seal_answers_fast_when_the_primary_went_silent(stack, primary, control):
+    """A fenced primary sends nothing, so the stream is open but quiet. The seal
+    shouldn't wait out a long read timeout before it answers."""
+    assert stack.wait_streaming({"receiver"}, timeout=90)
+    stack.pause("primary")
+    try:
+        started = time.time()
+        r = control.post("/v1/seal", {})
+        took = time.time() - started
+        assert r.status_code == 200, r.text
+        assert took < 3, f"seal took {took:.1f}s"
+    finally:
+        stack.unpause("primary")
+    r = control.post("/v1/connect", {"host": stack.primary})
+    assert r.status_code == 200, r.text
+    assert wait(lambda: _streaming(primary), timeout=60)

@@ -29,6 +29,10 @@ const RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 /// acker (`sole_acker == false`). Skipped in sole-acker mode.
 const BATCH_WINDOW: Duration = Duration::from_millis(2);
 
+/// How long an idle read waits before checking for a seal, re-target or shutdown.
+/// Status updates keep their own cadence.
+const IDLE_POLL: Duration = Duration::from_secs(1);
+
 /// Round an LSN down to its segment boundary.
 fn align(lsn: u64, seg_size: u64) -> u64 {
     lsn - (lsn % seg_size)
@@ -344,8 +348,12 @@ impl WalProcessor {
                 Some(ev) => ev,
 
                 // Wait for the next event from the transport, pass write and flush
-                // LSN to report to the transport
-                None => conn.recv_wal(write, flush)?,
+                // LSN to report to the transport. Short timeout, so a seal isn't
+                // stuck behind a quiet or dead stream.
+                None => {
+                    conn.set_read_timeout(IDLE_POLL)?;
+                    conn.recv_wal(write, flush)?
+                }
             };
 
             match event {
@@ -371,6 +379,7 @@ impl WalProcessor {
                         target = "wal_receive",
                         "server closed CopyOut (timeline switch)"
                     );
+                    conn.set_read_timeout(STATUS_UPDATE_INTERVAL)?; // not IDLE_POLL for the handshake
                     conn.end_copy()?;
                     let restart = writer
                         .finalize_partial(&self.shared_state.fsyncd_lsn)?

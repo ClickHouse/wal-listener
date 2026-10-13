@@ -31,8 +31,8 @@ struct UploadReq {
     to_lsn: String,
 }
 
-/// How long `/v1/seal` waits for the hot path to leave its session. A quiet stream
-/// notices within its 10s read timeout.
+/// How long `/v1/seal` waits for the hot path to leave its session. An idle stream
+/// notices within a second.
 const SEAL_WAIT: Duration = Duration::from_secs(15);
 
 /// `POST /v1/connect` body: the primary the receiver should stream from.
