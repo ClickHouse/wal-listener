@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result};
 
 use super::admin;
-use super::localstore::{DiskFs, DiskManager, archive_mark};
+use super::localstore::{DiskFs, DiskManager, archive_mark, recovery_mark};
 use super::replication::WalProcessor;
+use super::state_log::StateLog;
 use super::uploader::Uploader;
 use super::{SharedState, WAL_SEGMENT_SIZE, api, control};
 use walrus::config::Settings as WalrusSettings;
@@ -42,6 +43,7 @@ pub(crate) async fn run(
         "build object storage for the WAL receiver (WALG_S3_PREFIX or WALG_GS_PREFIX required)",
     )?;
     let disk = DiskFs::new(archive_dir.to_path_buf(), seg_size);
+    let state_log = StateLog::new(uploader_storage.clone());
     let uploader = Arc::new(Uploader::new(
         uploader_storage,
         settings.clone(),
@@ -62,6 +64,9 @@ pub(crate) async fn run(
     }
 
     // 3. Recover position, so upload API can unblock failover even in case of listener restart.
+    // Only a recovery mark gives the exact position; without it (a SIGKILL) recovery
+    // rounds down to a segment boundary, below acks the last run may have sent.
+    let exact_recovery = recovery_mark::read(archive_dir, seg_size).await.is_some();
     let recovery_lsn = disk
         .recover_position()
         .await
@@ -79,6 +84,38 @@ pub(crate) async fn run(
         recovery_lsn.map_or("cold-start".to_string(), |l| format_pg_lsn(l).to_string()),
         archived_lsn.map_or("unknown".to_string(), |l| format_pg_lsn(l).to_string()),
     );
+
+    // No acks until the state log says this process is streaming.
+    shared_state.set_stamp_ceiling(0);
+    let run_id = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let mut stamper = control::Stamper::new(
+        state_log,
+        uploader.clone(),
+        shared_state.clone(),
+        run_id,
+        exact_recovery,
+    );
+    // Bounded: a slow object store must not keep the API from binding.
+    match tokio::time::timeout(std::time::Duration::from_secs(5), stamper.load()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(
+            target = "sync_replica",
+            "state log: {e:#}; retrying in the background"
+        ),
+        Err(_) => tracing::warn!(
+            target = "sync_replica",
+            "state log: read timed out; retrying in the background"
+        ),
+    }
+    let (stop_stamper, stamper_stopped) = tokio::sync::oneshot::channel();
+    let stamper = tokio::spawn(stamper.run(stamper_stopped));
 
     // 4. Control loop + control API: both start unconditionally and own their
     //    retries; the poller connects on its first tick.
@@ -107,6 +144,17 @@ pub(crate) async fn run(
     .context("join sync receiver thread")?;
 
     // Receiver stopped → tear down the control-plane tasks and propagate its result.
+    // The stamper goes first: with no receiver left it can fence at the final frontier.
+    let _ = stop_stamper.send(());
+    if tokio::time::timeout(std::time::Duration::from_secs(5), stamper)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            target = "sync_replica",
+            "state log: fence on shutdown timed out"
+        );
+    }
     ctrl_loop.abort();
     api.abort();
     admin_api.abort();

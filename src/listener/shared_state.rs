@@ -73,6 +73,30 @@ pub(crate) struct SharedState {
     pub stream_up_since_ms: AtomicU64,
     /// Timestamp of the last heartbeat from inside the session.
     pub stream_last_heartbeat_ms: AtomicU64,
+    /// The highest flush the hot path may report: capped before this process has a
+    /// `streaming` record in the state log and after it fences. `u64::MAX` = no cap.
+    /// WRITER: stamper.
+    pub stamp_ceiling: AtomicU64,
+    /// Bumped after every `stamp_ceiling` change. WRITER: stamper.
+    pub stamp_epoch: AtomicU64,
+    /// The `stamp_epoch` the hot path has loaded; once stored, no ack above that
+    /// epoch's ceiling can still be sent. WRITER: hot path.
+    pub stamp_applied_epoch: AtomicU64,
+    /// From a fence left by an earlier process: no ack ever went past this frontier,
+    /// and the dr-tail holds WAL up to the delivered LSN. `0` = none. WRITER: stamper.
+    pub inherited_frontier: AtomicU64,
+    pub inherited_delivered: AtomicU64,
+    /// When the control poller last reached the primary; `0` = never. WRITER: poller.
+    pub primary_seen_ms: AtomicU64,
+    /// When our stream last took the replication slot; `0` while no session holds it.
+    /// WRITER: hot path.
+    pub slot_held_ms: AtomicU64,
+    /// Set while the stamper needs the primary's flushed position. WRITER: stamper.
+    pub bound_wanted: AtomicBool,
+    /// The primary's flushed WAL position, and when the query for it was sent.
+    /// WRITER: poller.
+    pub primary_flush_lsn: AtomicU64,
+    pub primary_flush_asked_ms: AtomicU64,
 }
 
 impl SharedState {
@@ -96,6 +120,41 @@ impl SharedState {
             self.sole_acker_since_ms.store(now, Ordering::Release);
         }
         prev
+    }
+
+    /// Publish a new ack ceiling and return its epoch. The ceiling is stored before the
+    /// epoch, so a reader that sees the epoch sees the ceiling.
+    pub(crate) fn set_stamp_ceiling(&self, ceiling: u64) -> u64 {
+        self.stamp_ceiling.store(ceiling, Ordering::Release);
+        self.stamp_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// The hot path's view of the ack ceiling. Recording the epoch here is the
+    /// handshake: every status sent before this call used an older ceiling, and every
+    /// one after it uses this one.
+    pub(crate) fn load_stamp_ceiling(&self) -> u64 {
+        let epoch = self.stamp_epoch.load(Ordering::Acquire);
+        let ceiling = self.stamp_ceiling.load(Ordering::Acquire);
+        self.stamp_applied_epoch.store(epoch, Ordering::Release);
+        ceiling
+    }
+
+    /// Publish a flushed-position sample; the time goes last, so a reader that sees it
+    /// sees a position at least that fresh.
+    pub(crate) fn record_primary_flush(&self, lsn: u64, asked_ms: u64) {
+        self.primary_flush_lsn.store(lsn, Ordering::Release);
+        self.primary_flush_asked_ms
+            .store(asked_ms, Ordering::Release);
+    }
+
+    /// Whether a ceiling is waiting for the hot path to load it.
+    pub(crate) fn stamp_pending(&self) -> bool {
+        self.stamp_epoch.load(Ordering::Acquire) > self.stamp_applied_epoch.load(Ordering::Acquire)
+    }
+
+    /// Whether the hot path has loaded the ceiling of `epoch` (or a later one).
+    pub(crate) fn stamp_applied(&self, epoch: u64) -> bool {
+        self.stamp_applied_epoch.load(Ordering::Acquire) >= epoch
     }
 
     /// Mark a new replication session: restarts the up-since clock and seeds the
@@ -126,6 +185,16 @@ impl Default for SharedState {
             sole_acker_ms_total: AtomicU64::new(0),
             sole_acker_acct_ms: AtomicU64::new(0),
             stream_last_heartbeat_ms: AtomicU64::new(0),
+            stamp_ceiling: AtomicU64::new(u64::MAX),
+            stamp_epoch: AtomicU64::new(0),
+            stamp_applied_epoch: AtomicU64::new(0),
+            inherited_frontier: AtomicU64::new(0),
+            inherited_delivered: AtomicU64::new(0),
+            primary_seen_ms: AtomicU64::new(0),
+            slot_held_ms: AtomicU64::new(0),
+            bound_wanted: AtomicBool::new(false),
+            primary_flush_lsn: AtomicU64::new(0),
+            primary_flush_asked_ms: AtomicU64::new(0),
         }
     }
 }
@@ -229,5 +298,23 @@ mod tests {
         );
         st.set_sole_acker_at(false, 4_500);
         assert_eq!(total(&st), first + 500);
+    }
+
+    #[test]
+    fn a_new_ceiling_counts_as_applied_only_once_the_hot_path_loads_it() {
+        let st = SharedState::default();
+        assert_eq!(st.load_stamp_ceiling(), u64::MAX, "no cap by default");
+
+        let epoch = st.set_stamp_ceiling(0x500);
+        assert!(!st.stamp_applied(epoch), "the hot path has not seen it yet");
+        assert_eq!(st.load_stamp_ceiling(), 0x500);
+        assert!(st.stamp_applied(epoch));
+
+        let later = st.set_stamp_ceiling(u64::MAX);
+        assert!(later > epoch);
+        assert!(!st.stamp_applied(later));
+        assert!(st.stamp_pending());
+        st.load_stamp_ceiling();
+        assert!(!st.stamp_pending());
     }
 }

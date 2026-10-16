@@ -42,8 +42,7 @@ pub(super) async fn route(
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     let resp = match (req.method(), req.uri().path()) {
         (&Method::GET, "/v1/status") => {
-            let lsn =
-                format_pg_lsn(state.shared_state.fsyncd_lsn.load(Ordering::Acquire)).to_string();
+            let lsn = format_pg_lsn(frontier(&state.shared_state)).to_string();
             let target = state
                 .shared_state
                 .target_primary
@@ -62,6 +61,14 @@ pub(super) async fn route(
         _ => json(StatusCode::NOT_FOUND, serde_json::json!({})),
     };
     Ok(resp)
+}
+
+/// The highest LSN this receiver, or an earlier one per its fence, may have acked.
+fn frontier(shared_state: &SharedState) -> u64 {
+    shared_state
+        .fsyncd_lsn
+        .load(Ordering::Acquire)
+        .max(shared_state.inherited_frontier.load(Ordering::Acquire))
 }
 
 /// Marks a dr-tail upload as in flight for as long as it is being served.
@@ -131,7 +138,7 @@ async fn upload(req: Request<Incoming>, state: &ApiState) -> Response<Full<Bytes
     // The gate must not exceed what we've durably fsync'd: if asked for more, the
     // CP is ahead of our frontier — report the frontier so it backs off. (Checked
     // before the S3-config gate so a legitimate 409 isn't masked as a 500.)
-    let frontier = state.shared_state.fsyncd_lsn.load(Ordering::Acquire);
+    let frontier = frontier(&state.shared_state);
     if to_lsn > frontier {
         return json(
             StatusCode::CONFLICT,
@@ -150,7 +157,22 @@ async fn upload(req: Request<Incoming>, state: &ApiState) -> Response<Full<Bytes
         );
     };
 
-    match uploader.upload_tail(from_lsn, to_lsn).await {
+    // An earlier process already put WAL up to `delivered` in the dr-tail. Below it the
+    // local disk may hold less, so answer from the inherited fence instead.
+    let delivered = state
+        .shared_state
+        .inherited_delivered
+        .load(Ordering::Acquire);
+    let local = state.shared_state.fsyncd_lsn.load(Ordering::Acquire);
+    let pushed = if to_lsn <= delivered || local < delivered {
+        Ok((0, to_lsn.min(delivered)))
+    } else {
+        uploader
+            .upload_tail(from_lsn.max(delivered), to_lsn)
+            .await
+            .map(|(n, durable)| (n, durable.max(delivered)))
+    };
+    match pushed {
         Ok((n, durable)) => {
             // Set archive_backlog_requested so the disk manager uploads wal
             // which the failed primary may have missed uploading
@@ -271,6 +293,183 @@ mod tests {
             .unwrap();
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["lastAcceptedLsn"], "0/16B3750");
+    }
+
+    #[tokio::test]
+    async fn an_empty_disk_answers_from_the_inherited_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: walrus::storage::DynStorage = Arc::new(
+            crate::listener::test_support::CreateIfAbsentFs::new(dir.path().join("store")),
+        );
+        let uploader = Arc::new(crate::listener::Uploader::new(
+            storage,
+            walrus::config::Settings::default(),
+            crate::listener::localstore::DiskFs::new(dir.path().to_path_buf(), 16),
+        ));
+        let shared_state = Arc::new(SharedState::default());
+        shared_state
+            .inherited_frontier
+            .store(0x5000, Ordering::Release);
+        shared_state
+            .inherited_delivered
+            .store(0x5000, Ordering::Release);
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state,
+            uploader: Some(uploader),
+        }))
+        .await;
+
+        let status: serde_json::Value = reqwest::get(format!("http://{addr}/v1/status"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["lastAcceptedLsn"], "0/5000");
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/upload"))
+            .body(r#"{"toLsn":"0/5000"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["pushedThroughLsn"], "0/5000");
+        assert_eq!(v["segments"], 0);
+    }
+
+    /// An uploader over `dir` with complete 16-byte segments `segs`, storing under `store/`.
+    fn uploader_over(dir: &std::path::Path, segs: &[u32]) -> Arc<crate::listener::Uploader> {
+        for n in segs {
+            let name = walrus::pg::wal::segment::SegmentName {
+                timeline: 1,
+                log_id: 0,
+                seg_no: *n,
+            }
+            .format();
+            std::fs::write(dir.join(name), vec![0u8; 16]).unwrap();
+        }
+        let storage: walrus::storage::DynStorage = Arc::new(
+            crate::listener::test_support::CreateIfAbsentFs::new(dir.join("store")),
+        );
+        Arc::new(crate::listener::Uploader::new(
+            storage,
+            walrus::config::Settings::default(),
+            crate::listener::localstore::DiskFs::new(dir.to_path_buf(), 16),
+        ))
+    }
+
+    async fn post_upload(addr: std::net::SocketAddr, body: &str) -> (u16, serde_json::Value) {
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/upload"))
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        (resp.status().as_u16(), resp.json().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_disk_behind_the_inherited_dr_tail_answers_from_it_without_uploading() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared_state = Arc::new(SharedState::default());
+        shared_state
+            .inherited_frontier
+            .store(0x3C, Ordering::Release);
+        shared_state
+            .inherited_delivered
+            .store(0x38, Ordering::Release);
+        shared_state.fsyncd_lsn.store(0x34, Ordering::Release);
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state,
+            uploader: Some(uploader_over(dir.path(), &[1, 2, 3])),
+        }))
+        .await;
+
+        let (status, v) = post_upload(addr, r#"{"toLsn":"0/3C"}"#).await;
+        assert_eq!(status, 200);
+        assert_eq!(v["pushedThroughLsn"], "0/38");
+        assert_eq!(v["segments"], 0);
+        assert!(
+            !dir.path().join("store/dr-tail").exists(),
+            "nothing uploaded"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upload_never_rewrites_what_an_earlier_process_delivered() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared_state = Arc::new(SharedState::default());
+        shared_state.inherited_frontier.store(32, Ordering::Release);
+        shared_state
+            .inherited_delivered
+            .store(32, Ordering::Release);
+        shared_state.fsyncd_lsn.store(56, Ordering::Release);
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state,
+            uploader: Some(uploader_over(dir.path(), &[1, 2, 3])),
+        }))
+        .await;
+
+        let (status, v) = post_upload(addr, r#"{"toLsn":"0/38"}"#).await;
+        assert_eq!(status, 200);
+        assert_eq!(v["pushedThroughLsn"], "0/38");
+        let tail = dir.path().join("store/dr-tail/wal_005");
+        assert!(
+            !tail.join("000000010000000000000001.lz4").exists(),
+            "below the inherited tail"
+        );
+        assert!(tail.join("000000010000000000000002.lz4").exists());
+        assert!(tail.join("000000010000000000000003.lz4").exists());
+    }
+
+    #[tokio::test]
+    async fn status_reports_the_local_frontier_once_it_passes_the_inherited_one() {
+        let shared_state = Arc::new(SharedState::default());
+        shared_state
+            .inherited_frontier
+            .store(0x5000, Ordering::Release);
+        shared_state.fsyncd_lsn.store(0x6000, Ordering::Release);
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state,
+            uploader: None,
+        }))
+        .await;
+        let v: serde_json::Value = reqwest::get(format!("http://{addr}/v1/status"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v["lastAcceptedLsn"], "0/6000");
+    }
+
+    /// The shape Clover sees after a fence whose dr-tail upload failed: the frontier is
+    /// known, but nothing past `delivered` can be handed over.
+    #[tokio::test]
+    async fn a_fence_with_nothing_delivered_reports_the_frontier_but_pushes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared_state = Arc::new(SharedState::default());
+        shared_state
+            .inherited_frontier
+            .store(0x38, Ordering::Release);
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state,
+            uploader: Some(uploader_over(dir.path(), &[])),
+        }))
+        .await;
+
+        let v: serde_json::Value = reqwest::get(format!("http://{addr}/v1/status"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v["lastAcceptedLsn"], "0/38");
+        let (status, v) = post_upload(addr, r#"{"toLsn":"0/38"}"#).await;
+        assert_eq!(status, 200);
+        assert_eq!(v["pushedThroughLsn"], "0/0");
     }
 
     #[tokio::test]

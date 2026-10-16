@@ -149,6 +149,8 @@ impl WalProcessor {
             if self.shutdown_requested() {
                 break 'session;
             }
+            // No session is open, so no status can be sent with an older ceiling.
+            self.shared_state.load_stamp_ceiling();
 
             // 1. Apply a pending re-target (failover) to the connect params.
             if self.target_changed() {
@@ -256,7 +258,9 @@ impl WalProcessor {
             );
 
             // 6. Stream until the session ends, then loop to reconnect.
-            match self.run_session(&mut conn, &mut writer, &mut timeline, &mut next_start) {
+            let ended = self.run_session(&mut conn, &mut writer, &mut timeline, &mut next_start);
+            self.shared_state.slot_held_ms.store(0, Ordering::Release);
+            match ended {
                 Ok(SessionEnd::Shutdown) => break 'session,
                 Ok(SessionEnd::Retarget) => {
                     tracing::info!(target = "wal_receive", "connect: re-target requested")
@@ -315,6 +319,9 @@ impl WalProcessor {
         next_start: &mut u64,
     ) -> Result<SessionEnd> {
         conn.start_replication(Some(self.slot_name.as_str()), *next_start, *timeline)?;
+        self.shared_state
+            .slot_held_ms
+            .store(crate::listener::process_ms(), Ordering::Release);
 
         let mut pending_event: Option<WalRecv> = None;
         loop {
@@ -448,6 +455,7 @@ impl WalProcessor {
             .fsyncd_lsn
             .load(Ordering::Acquire)
             .min(self.shared_state.ack_ceiling.load(Ordering::Relaxed))
+            .min(self.shared_state.load_stamp_ceiling())
             .min(write);
         (write, flush)
     }
@@ -459,6 +467,7 @@ impl WalProcessor {
             if self.shutdown_requested() || self.target_changed() {
                 return;
             }
+            self.shared_state.load_stamp_ceiling();
             std::thread::sleep(Duration::from_millis(50).min(deadline - Instant::now()));
         }
     }
@@ -618,6 +627,24 @@ mod tests {
             r.status_lsns(&w).1,
             8,
             "flush never exceeds the received write position"
+        );
+    }
+
+    #[test]
+    fn status_lsns_caps_flush_at_the_stamp_ceiling_and_applies_its_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = SyncSegmentWriter::new(1, dir.path().to_path_buf(), 16, 0).unwrap();
+        w.write(0, &[0xAB; 8]).unwrap();
+        let shared_state = Arc::new(SharedState::default());
+        shared_state.fsyncd_lsn.store(8, Ordering::Release);
+        let r = processor_for(shared_state.clone());
+
+        let epoch = shared_state.set_stamp_ceiling(3);
+        assert!(!shared_state.stamp_applied(epoch));
+        assert_eq!(r.status_lsns(&w).1, 3, "no ack above the stamp ceiling");
+        assert!(
+            shared_state.stamp_applied(epoch),
+            "computing a status applies the ceiling"
         );
     }
 }

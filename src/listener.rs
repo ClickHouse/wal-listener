@@ -6,6 +6,7 @@ pub mod localstore;
 pub mod replication;
 pub mod service;
 pub mod shared_state;
+pub mod state_log;
 pub mod uploader;
 
 #[cfg(test)]

@@ -116,7 +116,12 @@ pub(crate) async fn run(
         )
         .await
         {
-            Some(p) => p,
+            Some(p) => {
+                shared_state
+                    .primary_seen_ms
+                    .store(crate::listener::process_ms(), Ordering::Release);
+                p
+            }
             None => {
                 conn = None; // drop the (possibly broken) connection, reconnect next tick
                 fail_safe(&shared_state);
@@ -131,6 +136,22 @@ pub(crate) async fn run(
                 target = "sync_replica",
                 "sole_acker {prev} -> {sole} (peer_lsn={peer:?}, frontier={frontier:#x})"
             );
+        }
+
+        // Separate from the peer query, so a failure here never trips the fail-safe.
+        if shared_state.bound_wanted.load(Ordering::Acquire)
+            && let Some(c) = conn.as_ref()
+        {
+            let asked = crate::listener::process_ms();
+            if let Some(lsn) = bounded(
+                "poller flush lsn",
+                CONTROL_QUERY_TIMEOUT,
+                c.primary_flush_lsn(),
+            )
+            .await
+            {
+                shared_state.record_primary_flush(lsn, asked);
+            }
         }
 
         // Slow cadence: read the archived-WAL gate once and hand it to the disk-manager

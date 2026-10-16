@@ -40,6 +40,11 @@ impl SyncReplicationConn {
             if let Some(ev) = self.next_wal_event(write, flush)? {
                 return Ok(WalRecv::Event(ev));
             }
+            // Keepalives alone keep the socket busy, so the read timeout may never fire;
+            // hand a new ack cap back to the caller, which loads it between calls.
+            if self.shared_state.stamp_pending() {
+                return Ok(WalRecv::Timeout);
+            }
             match self.fill() {
                 Ok(()) => {}
                 Err(e) if is_timeout(&e) => return Ok(WalRecv::Timeout),

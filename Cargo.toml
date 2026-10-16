@@ -42,6 +42,7 @@ x509-cert = "0.2"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["server", "tokio"] }
 http-body-util = "0.1"
+futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
@@ -59,6 +60,8 @@ rcgen = "0.13"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json"] }
 # Test-only `Storage` double (create-if-absent) implements wal-rus's `#[async_trait]` Storage.
 async-trait = "0.1"
+# Paused clock for tests that wait out a timeout.
+tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
 lto = "thin"

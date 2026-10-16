@@ -77,6 +77,16 @@ impl ControlConn {
         }
     }
 
+    /// The primary's flushed WAL position. No receiver can have acked past it.
+    pub(crate) async fn primary_flush_lsn(&self) -> Result<u64> {
+        let row = self
+            .client
+            .query_one("SELECT pg_current_wal_flush_lsn()::text", &[])
+            .await
+            .context("query pg_current_wal_flush_lsn")?;
+        parse_pg_lsn(&row.get::<_, String>(0))
+    }
+
     /// The primary's `pg_stat_archiver.last_archived_wal` — the segment up to which
     /// the primary has shipped WAL (retained copies at/below it are redundant).
     /// `None` when nothing has been archived yet.

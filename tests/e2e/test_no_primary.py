@@ -4,6 +4,7 @@ reachable.
 
 from __future__ import annotations
 
+import json
 import time
 
 from helpers import lsn_to_int, wait
@@ -98,12 +99,12 @@ def test_receiver_restarts_and_serves_dr_tail_with_the_primary_down(
             f"recovered frontier {after} does not match the frontier held at {before}"
         )
 
-        # 4. DR-tail delivery still works with no primary.
+        # 4. DR-tail delivery still works with no primary. The fence taken when the
+        #    primary went away may already have pushed it, so no new segment is needed.
         r = control.post("/v1/upload", {"toLsn": after})
         assert r.status_code == 200, r.text
         body = r.json()
-        assert body["segments"] >= 1, f"nothing delivered to the DR-tail lane: {body}"
-        assert lsn_to_int(body["pushedThroughLsn"]) <= lsn_to_int(after)
+        assert body["pushedThroughLsn"] == after, f"tail not delivered up to the frontier: {body}"
 
         objs = s3.list_objects_v2(Bucket="walg", Prefix="cluster/dr-tail/")
         assert objs.get("KeyCount", 0) >= 1, f"no dr-tail objects in S3: {objs}"
@@ -111,10 +112,19 @@ def test_receiver_restarts_and_serves_dr_tail_with_the_primary_down(
         _restore(stack)
 
 
-def test_cold_start_with_no_primary_binds_and_advertises_no_frontier(stack, control):
-    """A receiver holding nothing must still answer, and answer `0/0` rather than
-    inventing a frontier from the primary's position (§27) — so a promote cannot be
-    gated on WAL we do not have."""
+def _fenced_frontier(s3):
+    """The frontier of the latest state record if it is a fence, else `0/0`."""
+    keys = [o["Key"] for o in s3.list_objects_v2(Bucket="walg", Prefix="cluster/listener-state/").get("Contents", [])]
+    if not keys:
+        return "0/0"
+    latest = json.loads(s3.get_object(Bucket="walg", Key=max(keys))["Body"].read())
+    return latest["frontier_lsn"] if latest["state"] == "fenced" else "0/0"
+
+
+def test_cold_start_with_no_primary_binds_and_advertises_only_a_fenced_frontier(stack, control, s3):
+    """A receiver holding nothing must still answer, and never invent a frontier from
+    the primary's position (§27): only a fence in the state log, whose WAL is already in
+    the dr-tail, may stand in for its own disk."""
     restarts = stack.restart_count("receiver")
     try:
         # Order matters: stop the primary first so no new WAL can arrive between the
@@ -133,13 +143,15 @@ def test_cold_start_with_no_primary_binds_and_advertises_no_frontier(stack, cont
         assert wait(lambda: _status(control) is not None, timeout=90), (
             "control API never bound on a cold start with no primary"
         )
-        assert _status(control) == "0/0", (
-            f"cold start must advertise no frontier, got {_status(control)}"
+        fenced = _fenced_frontier(s3)
+        assert _status(control) == fenced, (
+            f"cold start must advertise only the fenced frontier {fenced}, got {_status(control)}"
         )
 
-        # And it refuses to gate a promote on WAL it does not hold.
-        r = control.post("/v1/upload", {"toLsn": "0/1000000"})
+        # And it refuses to gate a promote on WAL past it.
+        past = lsn_to_int(fenced) + 0x1000000
+        r = control.post("/v1/upload", {"toLsn": f"{past >> 32:X}/{past & 0xFFFFFFFF:X}"})
         assert r.status_code == 409, r.text
-        assert r.json()["lastAcceptedLsn"] == "0/0"
+        assert r.json()["lastAcceptedLsn"] == fenced
     finally:
         _restore(stack)

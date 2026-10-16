@@ -18,6 +18,11 @@ pub(crate) struct CreateIfAbsentFs {
     /// that pass's candidate scan but present for the prune after it.
     spawn: Option<(PathBuf, u64)>,
     spawned: std::sync::atomic::AtomicBool,
+    /// Make every `put` / `put_if_absent` fail while set, to model an object-store outage.
+    pub(crate) fail_puts: std::sync::atomic::AtomicBool,
+    pub(crate) fail_creates: std::sync::atomic::AtomicBool,
+    /// A key left out of `list`, to model a writer that lands between a list and a create.
+    pub(crate) hidden: std::sync::Mutex<Option<String>>,
 }
 
 impl CreateIfAbsentFs {
@@ -28,6 +33,9 @@ impl CreateIfAbsentFs {
             root,
             spawn: None,
             spawned: std::sync::atomic::AtomicBool::new(false),
+            fail_puts: std::sync::atomic::AtomicBool::new(false),
+            fail_creates: std::sync::atomic::AtomicBool::new(false),
+            hidden: std::sync::Mutex::new(None),
         }
     }
 
@@ -58,6 +66,9 @@ impl Storage for CreateIfAbsentFs {
     }
 
     async fn put(&self, key: &str, body: AsyncReader, size_hint: Option<u64>) -> Result<()> {
+        if self.fail_puts.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(std::io::Error::other(format!("put refused for {key}")).into());
+        }
         self.inner.put(key, body, size_hint).await
     }
 
@@ -67,6 +78,9 @@ impl Storage for CreateIfAbsentFs {
         mut body: AsyncReader,
         _size_hint: Option<u64>,
     ) -> Result<PutIfAbsentOutcome> {
+        if self.fail_creates.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(std::io::Error::other(format!("put_if_absent refused for {key}")).into());
+        }
         let path = self.root.join(key);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).await?;
@@ -100,7 +114,12 @@ impl Storage for CreateIfAbsentFs {
     }
 
     async fn list(&self, prefix: &str) -> Result<ObjectStream> {
-        self.inner.list(prefix).await
+        let hidden = self.hidden.lock().unwrap().clone();
+        let inner = self.inner.list(prefix).await?;
+        Ok(Box::pin(futures::StreamExt::filter(inner, move |o| {
+            let keep = !matches!((o, &hidden), (Ok(o), Some(h)) if &o.key == h);
+            std::future::ready(keep)
+        })))
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
