@@ -448,6 +448,7 @@ impl WalProcessor {
             .fsyncd_lsn
             .load(Ordering::Acquire)
             .min(self.shared_state.ack_ceiling.load(Ordering::Relaxed))
+            .min(self.shared_state.stamp_cap.load(Ordering::SeqCst))
             .min(write);
         (write, flush)
     }

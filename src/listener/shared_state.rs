@@ -57,6 +57,9 @@ pub(crate) struct SharedState {
     /// Max flush the hot path may advertise (back-pressure). `u64::MAX` = no cap.
     /// WRITER: disk manager sweep. READER: hot path `status_lsns`
     pub ack_ceiling: AtomicU64,
+    /// Max flush while a stamp in object storage may still describe us (see
+    /// [`crate::listener::stamp`]). `u64::MAX` = no cap. WRITER: the poller's stamper.
+    pub stamp_cap: AtomicU64,
     /// Current target primary to stream from, set by `POST /v1/connect`.
     pub target_primary: Mutex<TargetPrimary>,
     /// Bumped on every replacement of `target_primary`, so each loop can notice its copy is
@@ -113,6 +116,7 @@ impl Default for SharedState {
             fsyncd_lsn: AtomicU64::new(0),
             sole_acker: AtomicBool::new(false),
             ack_ceiling: AtomicU64::new(u64::MAX),
+            stamp_cap: AtomicU64::new(u64::MAX),
             target_primary: Mutex::new(TargetPrimary {
                 host: String::new(),
                 port: 0,

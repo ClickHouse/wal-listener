@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::conn::ControlConn;
 use crate::listener::localstore::DiskManager;
+use crate::listener::stamp::Stamper;
 use crate::listener::{SharedState, WAL_SEGMENT_SIZE};
 use walrus::pg::replication::conn::PgConfig;
 
@@ -35,6 +36,8 @@ pub(crate) async fn run(
     shared_state: Arc<SharedState>,
     cfg: PgConfig,
     disk_manager: Arc<DiskManager>,
+    mut stamper: Stamper,
+    slot: String,
 ) {
     let mut cfg = cfg;
     let mut applied_epoch = shared_state.target_primary_epoch.load(Ordering::Acquire);
@@ -95,11 +98,16 @@ pub(crate) async fn run(
             )
             .await
             {
-                Some(c) => conn = Some(c),
+                Some(c) => {
+                    conn = Some(c);
+                    // It accepted a connection, so it isn't gone, even if queries time out.
+                    stamper.reachable(&cfg.host, None).await;
+                }
                 None => {
                     // Can't see the peer ⇒ assume it's gone and ack every frame
                     // ourselves (the safe side). Same response as a query failure below.
                     fail_safe(&shared_state);
+                    stamper.unreachable(&cfg.host, Instant::now()).await;
                     continue;
                 }
             }
@@ -120,9 +128,18 @@ pub(crate) async fn run(
             None => {
                 conn = None; // drop the (possibly broken) connection, reconnect next tick
                 fail_safe(&shared_state);
+                stamper.unreachable(&cfg.host, Instant::now()).await;
                 continue;
             }
         };
+        let slot_lsn = bounded(
+            "poller slot query",
+            CONTROL_QUERY_TIMEOUT,
+            c.slot_restart_lsn(&slot),
+        )
+        .await
+        .flatten();
+        stamper.reachable(&cfg.host, slot_lsn).await;
         let frontier = shared_state.fsyncd_lsn.load(Ordering::Acquire);
         let sole = peer_state.check_sole_acker(peer, frontier, now_ms);
         let prev = shared_state.set_sole_acker(sole);
