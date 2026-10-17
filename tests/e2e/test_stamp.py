@@ -1,7 +1,7 @@
 """The listener stamps its state in object storage when it loses the primary.
 
 A failover that can't reach the listener reads `listener-state.json` instead: how far the
-listener acked (`frontier`) and how far that is uploaded (`delivered`). Pausing the primary
+listener acked (`frontier`), all of it uploaded. Pausing the primary
 freezes it without closing the connection, like a dead host.
 """
 
@@ -34,7 +34,6 @@ def test_listener_stamps_when_the_primary_is_gone_and_clears_it_on_return(stack,
         s = _stamp(s3)
         assert s["primary"] == host
         assert lsn_to_int(s["frontier"]) >= acked, "the stamp must cover everything acked"
-        assert s["delivered"] == s["frontier"], "the whole tail is in object storage"
         listed = s3.list_objects_v2(Bucket="walg", Prefix="cluster/dr-tail/")
         assert listed.get("KeyCount", 0) >= 1
     finally:

@@ -206,10 +206,6 @@ impl Uploader {
         })
     }
 
-    /// Per-segment PUT shared by both lanes: build the object body once (the
-    /// `wal-push` pipeline), then write it at `key` with the lane's PUT semantics.
-    /// `Overwrite` (DR-tail, last-write-wins) always reports `Created`; `IfAbsent`
-    /// (fallback) reports whether it created the object or found it already present.
     /// Write a small object as-is (no compression or encryption), overwriting.
     pub(crate) async fn put_object(&self, key: &str, body: Vec<u8>) -> Result<()> {
         let len = body.len() as u64;
@@ -219,6 +215,10 @@ impl Uploader {
             .with_context(|| format!("put {key}"))
     }
 
+    /// Per-segment PUT shared by both lanes: build the object body once (the
+    /// `wal-push` pipeline), then write it at `key` with the lane's PUT semantics.
+    /// `Overwrite` (DR-tail, last-write-wins) always reports `Created`; `IfAbsent`
+    /// (fallback) reports whether it created the object or found it already present.
     async fn put_segment(
         &self,
         path: &Path,

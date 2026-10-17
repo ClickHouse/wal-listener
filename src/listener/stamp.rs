@@ -1,10 +1,10 @@
 //! The listener's state in object storage, for a failover that can't reach it.
 //!
 //! When the primary has been unreachable for [`STAMP_AFTER`], the listener stops
-//! acking, uploads its tail and writes `listener-state.json`: how far it acked
-//! (`frontier`) and how far that is in object storage (`delivered`). The control
-//! plane reads it only when the listener itself is gone. Before acking again it
-//! overwrites the file with `streaming`, so a stamp is never older than an ack.
+//! acking, uploads its tail and writes `listener-state.json` with how far it acked
+//! (`frontier`), all of it in object storage. The control plane reads it only when
+//! the listener itself is gone. Before acking again it overwrites the file with
+//! `streaming`, so a stamp is never older than an ack.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -23,17 +23,13 @@ pub(crate) const KEY: &str = "listener-state.json";
 pub(crate) const STAMP_AFTER: Duration = Duration::from_secs(5);
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct State<'a> {
-    /// `sealed` (trust it), `tainted` (we may have acked more than we hold) or
-    /// `streaming` (acking; nothing to trust).
+    /// `sealed` (trust it) or `streaming` (acking; nothing to trust).
     state: &'a str,
     /// The primary we lost (its address, as configured).
     primary: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     frontier: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    delivered: Option<String>,
 }
 
 pub(crate) struct Stamper {
@@ -89,40 +85,42 @@ impl Stamper {
         let cap = shared.fsyncd_lsn.load(Ordering::SeqCst);
         shared.stamp_cap.fetch_min(cap, Ordering::SeqCst);
         let frontier = shared.fsyncd_lsn.load(Ordering::SeqCst);
-        if frontier == 0 {
-            return; // holds nothing
+        // We may hold less than this process, or one before it, acked: leave any
+        // older stamp alone.
+        if frontier == 0 || self.slot_lsn.is_none_or(|acked| frontier < acked) {
+            return;
         }
         // What the primary archived is restorable from the main archive already.
         let archived = shared.archived_gate.load(Ordering::Acquire);
-        let delivered = match self.uploader.upload_tail(archived, frontier).await {
-            Ok((_, d)) => d.max(archived.min(frontier)),
+        match self.uploader.upload_tail(archived, frontier).await {
+            Ok((_, d)) if d.max(archived) >= frontier => {}
+            Ok((_, d)) => {
+                return tracing::warn!(
+                    target = "sync_replica",
+                    "stamp upload stopped at {}, retrying",
+                    format_pg_lsn(d)
+                );
+            }
             Err(e) => return tracing::warn!(target = "sync_replica", "stamp upload: {e:#}"),
-        };
-        let state = match self.slot_lsn {
-            Some(acked) if frontier >= acked => "sealed",
-            _ => "tainted",
-        };
-        let lsns = Some((frontier, delivered));
-        match self.put(state, primary, lsns).await {
+        }
+        match self.put("sealed", primary, Some(frontier)).await {
             Ok(()) => {
                 self.stamped = true;
                 tracing::info!(
                     target = "sync_replica",
-                    "primary {primary} unreachable: stamped {state} at {}, delivered {}",
-                    format_pg_lsn(frontier),
-                    format_pg_lsn(delivered)
+                    "primary {primary} unreachable: stamped sealed at {}",
+                    format_pg_lsn(frontier)
                 );
             }
             Err(e) => tracing::warn!(target = "sync_replica", "stamp: {e:#}"),
         }
     }
 
-    async fn put(&self, state: &str, primary: &str, lsns: Option<(u64, u64)>) -> Result<()> {
+    async fn put(&self, state: &str, primary: &str, frontier: Option<u64>) -> Result<()> {
         let body = serde_json::to_vec(&State {
             state,
             primary,
-            frontier: lsns.map(|(f, _)| format_pg_lsn(f).to_string()),
-            delivered: lsns.map(|(_, d)| format_pg_lsn(d).to_string()),
+            frontier: frontier.map(|f| format_pg_lsn(f).to_string()),
         })?;
         self.uploader.put_object(KEY, body).await
     }
@@ -173,8 +171,10 @@ mod tests {
         assert_eq!(v["state"], "sealed");
         assert_eq!(v["primary"], "10.0.0.1");
         assert_eq!(v["frontier"], "0/14");
-        assert_eq!(v["delivered"], "0/14", "the tail was uploaded first");
-        assert!(dir.path().join("store/dr-tail").exists());
+        assert!(
+            dir.path().join("store/dr-tail").exists(),
+            "the tail was uploaded first"
+        );
         assert_eq!(
             s.shared_state.stamp_cap.load(Ordering::SeqCst),
             20,
@@ -182,35 +182,30 @@ mod tests {
         );
     }
 
-    /// A restarted process may hold less than its predecessor acked; the slot says how much.
+    /// A restarted process may hold less than its predecessor acked; the slot says how
+    /// much. It then writes nothing, so a predecessor's stamp stays as it was.
     #[tokio::test]
-    async fn taints_a_stamp_it_cannot_vouch_for() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut s = stamper(dir.path(), 20);
-        s.reachable("10.0.0.1", Some(24)).await; // the primary saw an ack past what we hold
-        let t0 = Instant::now();
-        s.unreachable("10.0.0.1", t0).await;
-        s.unreachable("10.0.0.1", t0 + STAMP_AFTER).await;
-        assert_eq!(stamp(dir.path()).unwrap()["state"], "tainted");
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut s = stamper(dir.path(), 20); // never saw the primary at all
-        s.unreachable("10.0.0.1", t0).await;
-        s.unreachable("10.0.0.1", t0 + STAMP_AFTER).await;
-        assert_eq!(stamp(dir.path()).unwrap()["state"], "tainted");
-
-        // After an empty-disk restart we re-ack lower, and the primary lowers the slot.
-        let dir = tempfile::tempdir().unwrap();
-        let mut s = stamper(dir.path(), 20);
-        s.reachable("10.0.0.1", Some(24)).await;
-        s.reachable("10.0.0.1", Some(20)).await;
-        s.unreachable("10.0.0.1", t0).await;
-        s.unreachable("10.0.0.1", t0 + STAMP_AFTER).await;
-        assert_eq!(
-            stamp(dir.path()).unwrap()["state"],
-            "tainted",
-            "the slot was once ahead"
-        );
+    async fn leaves_an_older_stamp_alone_when_it_cannot_vouch() {
+        let older = r#"{"state":"sealed","primary":"10.0.0.1","frontier":"0/18"}"#;
+        let cases: [&[Option<u64>]; 3] = [
+            &[Some(24)],           // the primary saw an ack past what we hold
+            &[],                   // never saw the primary at all
+            &[Some(24), Some(20)], // re-acked lower after an empty-disk restart
+        ];
+        for seen in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = stamper(dir.path(), 20);
+            std::fs::create_dir_all(dir.path().join("store")).unwrap();
+            std::fs::write(dir.path().join("store").join(KEY), older).unwrap();
+            for slot in seen {
+                s.reachable("10.0.0.1", *slot).await;
+            }
+            let t0 = Instant::now();
+            s.unreachable("10.0.0.1", t0).await;
+            s.unreachable("10.0.0.1", t0 + STAMP_AFTER).await;
+            let left = std::fs::read_to_string(dir.path().join("store").join(KEY)).unwrap();
+            assert_eq!(left, older, "slot readings {seen:?}");
+        }
     }
 
     /// An overloaded primary: queries time out, but it still accepts connections.
@@ -243,7 +238,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn counts_what_the_primary_already_archived_as_delivered() {
+    async fn trusts_what_the_primary_already_archived() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = stamper(dir.path(), 20);
         s.shared_state.archived_gate.store(32, Ordering::SeqCst); // archived past our frontier
@@ -252,11 +247,11 @@ mod tests {
         s.unreachable("10.0.0.1", t0).await;
         s.unreachable("10.0.0.1", t0 + STAMP_AFTER).await;
         let v = stamp(dir.path()).unwrap();
-        assert_eq!(v["state"], "sealed");
         assert_eq!(
-            v["delivered"], "0/14",
+            v["state"], "sealed",
             "nothing left to upload, all of it is archived"
         );
+        assert_eq!(v["frontier"], "0/14");
         assert!(
             !dir.path().join("store/dr-tail").exists(),
             "archived WAL isn't re-uploaded"
