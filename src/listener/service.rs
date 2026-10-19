@@ -9,7 +9,6 @@ use anyhow::{Context, Result};
 use super::admin;
 use super::localstore::{DiskFs, DiskManager, archive_mark};
 use super::replication::WalProcessor;
-use super::stamp::Stamper;
 use super::uploader::Uploader;
 use super::{SharedState, WAL_SEGMENT_SIZE, api, control};
 use walrus::config::Settings as WalrusSettings;
@@ -70,8 +69,7 @@ pub(crate) async fn run(
     shared_state
         .fsyncd_lsn
         .store(recovery_lsn.unwrap_or(0), Ordering::Release);
-    // A stamp an earlier process left may still be in object storage: ack nothing
-    // new until the poller has replaced it with `streaming`.
+    // No acks past what we hold until the poller clears any stamp an earlier run left.
     shared_state
         .stamp_cap
         .store(recovery_lsn.unwrap_or(0), Ordering::SeqCst);
@@ -92,8 +90,7 @@ pub(crate) async fn run(
         shared_state.clone(),
         pg_config.clone(),
         disk_manager,
-        Stamper::new(shared_state.clone(), uploader.clone()),
-        slot_name.clone(),
+        uploader.clone(),
     ));
     let api = tokio::spawn(api::serve_api(shared_state.clone(), Some(uploader)));
     let admin_api = tokio::spawn(admin::serve_admin_api(shared_state.clone()));

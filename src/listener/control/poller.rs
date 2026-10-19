@@ -6,11 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use anyhow::{Result, bail};
+use walrus::pg::backup::format_pg_lsn;
+use walrus::pg::replication::conn::PgConfig;
+
 use super::conn::ControlConn;
 use crate::listener::localstore::DiskManager;
-use crate::listener::stamp::Stamper;
-use crate::listener::{SharedState, WAL_SEGMENT_SIZE};
-use walrus::pg::replication::conn::PgConfig;
+use crate::listener::{SharedState, Uploader, WAL_SEGMENT_SIZE};
 
 /// How often the primary-poller snapshots the primary (sole-acker latency target)
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -24,6 +26,14 @@ const DISK_MANAGER_INTERVAL: Duration = Duration::from_secs(30);
 const CONTROL_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Cap on establishing a control connection.
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the primary must be unreachable before we stamp.
+const STAMP_AFTER: Duration = Duration::from_secs(5);
+/// Cap on one stamp attempt: tail upload plus PUT.
+const STAMP_TIMEOUT: Duration = Duration::from_secs(60);
+/// Cap on clearing the stamp; short, as a waiting poller can't see a standby die.
+const CLEAR_TIMEOUT: Duration = Duration::from_secs(2);
+/// Next to `wal_005/` and `dr-tail/`; the control plane reads it on failover.
+const STAMP_KEY: &str = "listener-state.json";
 
 /// The primary-poller loop: one side SQL connection, one snapshot per tick. Every
 /// tick drives `sole_acker` (fast); dispatches archive_backlog_requested handling.
@@ -36,13 +46,13 @@ pub(crate) async fn run(
     shared_state: Arc<SharedState>,
     cfg: PgConfig,
     disk_manager: Arc<DiskManager>,
-    mut stamper: Stamper,
-    slot: String,
+    uploader: Arc<Uploader>,
 ) {
     let mut cfg = cfg;
     let mut applied_epoch = shared_state.target_primary_epoch.load(Ordering::Acquire);
     let mut conn: Option<ControlConn> = None;
     let mut peer_state = PeerStateTracker::new(PEER_STALENESS_MS);
+    let mut stamp = Stamp::default();
     let started = Instant::now();
     let mut tick = tokio::time::interval(POLL_INTERVAL);
     // Stay on the fixed POLL_INTERVAL grid: if a tick's work overruns (slow query
@@ -87,6 +97,7 @@ pub(crate) async fn run(
             applied_epoch = epoch;
             // Drop the connection to the old primary.
             conn = None;
+            stamp = Stamp::default();
         }
 
         // Keeping the control connection alive
@@ -100,14 +111,14 @@ pub(crate) async fn run(
             {
                 Some(c) => {
                     conn = Some(c);
-                    // It accepted a connection, so it isn't gone, even if queries time out.
-                    stamper.reachable(&cfg.host, None).await;
+                    // Reachable, even if its queries time out.
+                    stamp.last_seen = Some(Instant::now());
                 }
                 None => {
                     // Can't see the peer ⇒ assume it's gone and ack every frame
                     // ourselves (the safe side). Same response as a query failure below.
                     fail_safe(&shared_state);
-                    stamper.unreachable(&cfg.host, Instant::now()).await;
+                    stamp.lost(&shared_state, &uploader, &cfg.host).await;
                     continue;
                 }
             }
@@ -128,21 +139,14 @@ pub(crate) async fn run(
             None => {
                 conn = None; // drop the (possibly broken) connection, reconnect next tick
                 fail_safe(&shared_state);
-                stamper.unreachable(&cfg.host, Instant::now()).await;
+                stamp.lost(&shared_state, &uploader, &cfg.host).await;
                 continue;
             }
         };
-        let slot_lsn = bounded(
-            "poller slot query",
-            CONTROL_QUERY_TIMEOUT,
-            c.slot_restart_lsn(&slot),
-        )
-        .await
-        .flatten();
-        stamper.reachable(&cfg.host, slot_lsn).await;
         let frontier = shared_state.fsyncd_lsn.load(Ordering::Acquire);
         let sole = peer_state.check_sole_acker(peer, frontier, now_ms);
         let prev = shared_state.set_sole_acker(sole);
+        stamp.seen(&shared_state, &uploader, &cfg.host, sole).await;
         if prev != sole {
             tracing::info!(
                 target = "sync_replica",
@@ -177,6 +181,103 @@ pub(crate) async fn run(
 /// On any poll error, assume sole acker — the safe side (per-frame fsync).
 fn fail_safe(shared_state: &SharedState) {
     shared_state.set_sole_acker(true);
+}
+
+/// The S3 record of how far we acked, for a failover that can't reach us.
+#[derive(Default)]
+struct Stamp {
+    /// When this process last reached the current primary. `None`: never, so it holds
+    /// nothing newer than an earlier stamp.
+    last_seen: Option<Instant>,
+    stamped: bool,
+    /// Our `streaming` is the latest stamp. False at start: an earlier run may have
+    /// left `sealed`.
+    cleared: bool,
+}
+
+impl Stamp {
+    /// The primary answered: clear the stamp, then lift the cap. `sole`: no standby
+    /// acked this tick.
+    async fn seen(&mut self, shared: &SharedState, uploader: &Uploader, primary: &str, sole: bool) {
+        self.last_seen = Some(Instant::now());
+        self.stamped = false;
+        if self.cleared {
+            return;
+        }
+        let streaming = put_stamp(uploader, "streaming", primary, None);
+        if bounded("clear stamp", CLEAR_TIMEOUT, streaming)
+            .await
+            .is_some()
+        {
+            self.cleared = true;
+            shared.stamp_cap.store(u64::MAX, Ordering::SeqCst);
+            tracing::info!(
+                target = "sync_replica",
+                "primary {primary} reachable: stamp cleared"
+            );
+        } else if sole && shared.stamp_cap.swap(u64::MAX, Ordering::SeqCst) != u64::MAX {
+            // With no other acker the cap would stall commits. The stamp is stale only
+            // until a retry lands.
+            tracing::warn!(
+                target = "sync_replica",
+                "acking past an uncleared stamp: no standby is acking and S3 is failing"
+            );
+        }
+    }
+
+    /// The primary didn't answer. Stamp after [`STAMP_AFTER`], retrying each tick.
+    async fn lost(&mut self, shared: &SharedState, uploader: &Uploader, primary: &str) {
+        if self.stamped || self.last_seen.is_none_or(|t| t.elapsed() < STAMP_AFTER) {
+            return;
+        }
+        self.cleared = false;
+        self.stamped = bounded(
+            "stamp",
+            STAMP_TIMEOUT,
+            write_sealed(shared, uploader, primary),
+        )
+        .await
+        .is_some();
+    }
+}
+
+/// Cap acks, upload the tail, then record how far we acked.
+async fn write_sealed(shared: &SharedState, uploader: &Uploader, primary: &str) -> Result<()> {
+    // Cap first, then read: fsyncd only grows, so no earlier ack is past this read.
+    shared
+        .stamp_cap
+        .fetch_min(shared.fsyncd_lsn.load(Ordering::SeqCst), Ordering::SeqCst);
+    let frontier = shared.fsyncd_lsn.load(Ordering::SeqCst);
+    // The main archive already holds this much.
+    let archived = shared.archived_gate.load(Ordering::Acquire);
+    let (_, delivered) = uploader.upload_tail(archived, frontier).await?;
+    if delivered.max(archived) < frontier {
+        bail!("tail upload stopped at {}", format_pg_lsn(delivered));
+    }
+    put_stamp(uploader, "sealed", primary, Some(frontier)).await?;
+    tracing::info!(
+        target = "sync_replica",
+        "primary {primary} unreachable: stamped sealed at {}",
+        format_pg_lsn(frontier)
+    );
+    Ok(())
+}
+
+/// `sealed`: the tail is uploaded to `frontier` and nothing past it was acked.
+/// `streaming`: acking, nothing to trust.
+async fn put_stamp(
+    uploader: &Uploader,
+    state: &str,
+    primary: &str,
+    frontier: Option<u64>,
+) -> Result<()> {
+    let mut body = serde_json::json!({ "state": state, "primary": primary });
+    if let Some(f) = frontier {
+        body["frontier"] = format_pg_lsn(f).to_string().into();
+    }
+    uploader
+        .put_object(STAMP_KEY, serde_json::to_vec(&body)?)
+        .await
 }
 
 /// Bound control loop awaits. Logs and reports `None` on either failure or timeout —
@@ -297,6 +398,170 @@ impl PeerStateTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::listener::localstore::DiskFs;
+    use crate::listener::test_support::CreateIfAbsentFs;
+    use walrus::config::Settings as WalrusSettings;
+
+    /// A tempdir holding one 16-byte segment (LSNs 16..32), acks at `fsyncd`, and an
+    /// uploader whose objects land in `<dir>/store`.
+    fn setup(dir: &std::path::Path, fsyncd: u64) -> (SharedState, Uploader) {
+        std::fs::write(dir.join("000000010000000000000001"), vec![0u8; 16]).unwrap();
+        let store = Arc::new(CreateIfAbsentFs::new(dir.join("store")));
+        let uploader = Uploader::new(
+            store,
+            WalrusSettings::default(),
+            DiskFs::new(dir.into(), 16),
+        );
+        let shared = SharedState::default();
+        shared.fsyncd_lsn.store(fsyncd, Ordering::SeqCst);
+        (shared, uploader)
+    }
+
+    fn read_stamp(dir: &std::path::Path) -> Option<serde_json::Value> {
+        let raw = std::fs::read(dir.join("store").join(STAMP_KEY)).ok()?;
+        Some(serde_json::from_slice(&raw).unwrap())
+    }
+
+    fn cap(shared: &SharedState) -> u64 {
+        shared.stamp_cap.load(Ordering::SeqCst)
+    }
+
+    /// A read-only store fails every PUT.
+    fn read_only(dir: &std::path::Path, on: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if on { 0o500 } else { 0o700 };
+        std::fs::set_permissions(dir.join("store"), std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    const GONE: Duration = Duration::from_secs(6);
+
+    /// Last reached the primary longer ago than the stamp delay.
+    fn gone() -> Stamp {
+        Stamp {
+            last_seen: Instant::now().checked_sub(GONE),
+            ..Stamp::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn stamps_once_the_primary_has_been_gone_long_enough() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, up) = setup(dir.path(), 20);
+        let mut st = Stamp {
+            last_seen: Some(Instant::now()),
+            ..Stamp::default()
+        };
+
+        st.lost(&shared, &up, "10.0.0.1").await;
+        assert!(read_stamp(dir.path()).is_none(), "too early");
+        assert_eq!(cap(&shared), u64::MAX);
+
+        st.last_seen = Instant::now().checked_sub(GONE);
+        st.lost(&shared, &up, "10.0.0.1").await;
+        assert_eq!(
+            read_stamp(dir.path()).unwrap(),
+            serde_json::json!({"state": "sealed", "primary": "10.0.0.1", "frontier": "0/14"})
+        );
+        assert!(
+            dir.path().join("store/dr-tail").exists(),
+            "tail uploaded first"
+        );
+        assert_eq!(cap(&shared), 20, "acks capped at the stamp");
+    }
+
+    /// An empty-disk restart with the primary down must keep the old pod's stamp.
+    #[tokio::test]
+    async fn a_process_that_never_reached_the_primary_leaves_the_stamp_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, up) = setup(dir.path(), 0);
+        let older = r#"{"state":"sealed","primary":"10.0.0.1","frontier":"0/18"}"#;
+        std::fs::write(dir.path().join("store").join(STAMP_KEY), older).unwrap();
+
+        Stamp::default().lost(&shared, &up, "10.0.0.1").await;
+        assert_eq!(read_stamp(dir.path()).unwrap()["frontier"], "0/18");
+    }
+
+    #[tokio::test]
+    async fn a_short_upload_writes_no_stamp_and_keeps_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, up) = setup(dir.path(), 40); // past the one retained segment
+        let mut st = gone();
+
+        st.lost(&shared, &up, "10.0.0.1").await;
+        assert!(read_stamp(dir.path()).is_none());
+        assert_eq!(cap(&shared), 40, "cap held; retried next tick");
+    }
+
+    #[tokio::test]
+    async fn trusts_what_the_primary_already_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, up) = setup(dir.path(), 20);
+        shared.archived_gate.store(32, Ordering::SeqCst);
+        let mut st = gone();
+
+        st.lost(&shared, &up, "10.0.0.1").await;
+        assert_eq!(read_stamp(dir.path()).unwrap()["state"], "sealed");
+        assert!(
+            !dir.path().join("store/dr-tail").exists(),
+            "archived WAL isn't re-uploaded"
+        );
+    }
+
+    #[tokio::test]
+    async fn clears_the_stamp_before_acking_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, up) = setup(dir.path(), 20);
+        let mut st = gone();
+        st.cleared = true; // an earlier outage was cleared
+        st.lost(&shared, &up, "10.0.0.1").await;
+
+        st.seen(&shared, &up, "10.0.0.1", false).await;
+        assert_eq!(
+            read_stamp(dir.path()).unwrap(),
+            serde_json::json!({"state": "streaming", "primary": "10.0.0.1"})
+        );
+        assert_eq!(cap(&shared), u64::MAX);
+        assert!(!st.stamped, "the next outage stamps again");
+    }
+
+    #[tokio::test]
+    async fn the_cap_stays_until_the_stamp_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, up) = setup(dir.path(), 20);
+        shared.stamp_cap.store(16, Ordering::SeqCst); // as a fresh process starts
+        read_only(dir.path(), true);
+        let mut st = Stamp::default();
+
+        st.seen(&shared, &up, "10.0.0.1", false).await;
+        assert_eq!(cap(&shared), 16, "an old stamp may still be there");
+
+        read_only(dir.path(), false);
+        st.seen(&shared, &up, "10.0.0.1", false).await;
+        assert_eq!(read_stamp(dir.path()).unwrap()["state"], "streaming");
+        assert_eq!(cap(&shared), u64::MAX);
+    }
+
+    /// With no standby acking, a cap we can't lift would stall every commit.
+    #[tokio::test]
+    async fn the_only_acker_acks_while_s3_fails_and_clears_the_stamp_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, up) = setup(dir.path(), 20);
+        shared.stamp_cap.store(16, Ordering::SeqCst);
+        read_only(dir.path(), true);
+        let mut st = Stamp::default();
+
+        st.seen(&shared, &up, "10.0.0.1", true).await;
+        assert_eq!(cap(&shared), u64::MAX, "acks flow");
+
+        read_only(dir.path(), false);
+        st.seen(&shared, &up, "10.0.0.1", true).await;
+        assert_eq!(
+            read_stamp(dir.path()).unwrap()["state"],
+            "streaming",
+            "retried"
+        );
+        assert!(st.cleared);
+    }
 
     #[test]
     fn present_peer_advancing_is_not_sole() {

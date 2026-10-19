@@ -77,22 +77,6 @@ impl ControlConn {
         }
     }
 
-    /// Our slot's `restart_lsn`: the primary's record of how far we acked.
-    pub(crate) async fn slot_restart_lsn(&self, slot: &str) -> Result<Option<u64>> {
-        let row = self
-            .client
-            .query_opt(
-                "SELECT restart_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
-                &[&slot],
-            )
-            .await
-            .context("query slot restart_lsn")?;
-        match row.and_then(|r| r.get::<_, Option<String>>(0)) {
-            Some(s) => Ok(Some(parse_pg_lsn(&s)?)),
-            None => Ok(None),
-        }
-    }
-
     /// The primary's `pg_stat_archiver.last_archived_wal` — the segment up to which
     /// the primary has shipped WAL (retained copies at/below it are redundant).
     /// `None` when nothing has been archived yet.

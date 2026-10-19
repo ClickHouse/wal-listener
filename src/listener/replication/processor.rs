@@ -440,13 +440,14 @@ impl WalProcessor {
     }
 
     /// The `(write, flush)` LSNs to report in a standby status update. `flush` is the
-    /// fsync'd durable frontier, capped by the backpressure set by the disk manager.
+    /// fsync'd durable frontier, capped by disk-manager backpressure and by the stamp.
+    /// SeqCst pairs with the cap-then-read in `write_sealed`.
     fn status_lsns(&self, writer: &SyncSegmentWriter) -> (u64, u64) {
         let write = writer.write_position();
         let flush = self
             .shared_state
             .fsyncd_lsn
-            .load(Ordering::Acquire)
+            .load(Ordering::SeqCst)
             .min(self.shared_state.ack_ceiling.load(Ordering::Relaxed))
             .min(self.shared_state.stamp_cap.load(Ordering::SeqCst))
             .min(write);
@@ -611,6 +612,9 @@ mod tests {
         // back-pressure ceiling below the frontier pins the reported flush
         shared_state.ack_ceiling.store(4, Ordering::Release);
         assert_eq!(r.status_lsns(&w).1, 4, "ceiling caps the flush");
+        shared_state.stamp_cap.store(3, Ordering::SeqCst);
+        assert_eq!(r.status_lsns(&w).1, 3, "the stamp caps the flush");
+        shared_state.stamp_cap.store(u64::MAX, Ordering::SeqCst);
 
         // fsyncd ahead of the write position (guarded): flush never exceeds write
         shared_state.ack_ceiling.store(u64::MAX, Ordering::Release);

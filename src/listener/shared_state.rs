@@ -57,8 +57,8 @@ pub(crate) struct SharedState {
     /// Max flush the hot path may advertise (back-pressure). `u64::MAX` = no cap.
     /// WRITER: disk manager sweep. READER: hot path `status_lsns`
     pub ack_ceiling: AtomicU64,
-    /// Max flush while a stamp in object storage may still describe us (see
-    /// [`crate::listener::stamp`]). `u64::MAX` = no cap. WRITER: the poller's stamper.
+    /// Max flush while the S3 stamp may be below our acks. `u64::MAX` = no cap.
+    /// WRITER: control loop (poller). READER: hot path `status_lsns`
     pub stamp_cap: AtomicU64,
     /// Current target primary to stream from, set by `POST /v1/connect`.
     pub target_primary: Mutex<TargetPrimary>,
