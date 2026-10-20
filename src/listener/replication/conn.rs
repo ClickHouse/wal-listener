@@ -55,6 +55,17 @@ impl SyncReplicationConn {
         }
         let addr = format!("{}:{}", cfg.host, cfg.port);
         let raw = connect_tcp(&addr).with_context(|| format!("connect to {addr}"))?;
+        // A vanished host ends the session in this time, not after ~15 min of retransmits.
+        #[cfg(target_os = "linux")]
+        {
+            let secs = shared_state
+                .tcp_user_timeout_secs
+                .load(std::sync::atomic::Ordering::Acquire);
+            let sock = socket2::SockRef::from(&raw);
+            if let Err(e) = sock.set_tcp_user_timeout(Some(Duration::from_secs(secs))) {
+                tracing::warn!(target = "wal_receive", %addr, "set TCP_USER_TIMEOUT failed: {e}");
+            }
+        }
         let (socket, _tls) = maybe_upgrade_sync(raw, &cfg.host, cfg.sslmode, &cfg.tls)
             .with_context(|| format!("tls negotiation against {addr}"))?;
         // Disable Nagle so the small status ack every commit blocks on isn't

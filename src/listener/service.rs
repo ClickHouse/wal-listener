@@ -22,9 +22,13 @@ pub(crate) async fn run(
     pg_config: PgConfig,
     slot_name: String,
     max_retained_bytes: u64,
+    tcp_user_timeout_secs: u64,
 ) -> Result<()> {
     // Shared services.
     let shared_state = Arc::new(SharedState::default());
+    shared_state
+        .tcp_user_timeout_secs
+        .store(tcp_user_timeout_secs, Ordering::Release);
     // Seed the `SharedState::target_primary` from config
     *shared_state
         .target_primary
@@ -69,6 +73,21 @@ pub(crate) async fn run(
     shared_state
         .fsyncd_lsn
         .store(recovery_lsn.unwrap_or(0), Ordering::Release);
+    // An empty-disk restart answers from the stamp its predecessor left about this primary.
+    let stamp = uploader.stamped_frontier(&pg_config.host);
+    match tokio::time::timeout(std::time::Duration::from_secs(5), stamp).await {
+        Ok(Ok(Some(f))) if f > recovery_lsn.unwrap_or(0) => {
+            shared_state.stamp_frontier.store(f, Ordering::Release);
+            tracing::info!(
+                target = "wal_receive",
+                "serving the stamped frontier {}",
+                format_pg_lsn(f)
+            );
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!(target = "wal_receive", "read stamp: {e:#}"),
+        Err(_) => tracing::warn!(target = "wal_receive", "read stamp: timed out"),
+    }
     let archived_lsn = archive_mark::read(archive_dir).await;
     shared_state
         .archived_gate
@@ -87,7 +106,7 @@ pub(crate) async fn run(
         pg_config.clone(),
         disk_manager,
     ));
-    let api = tokio::spawn(api::serve_api(shared_state.clone(), Some(uploader)));
+    let api = tokio::spawn(api::serve_api(shared_state.clone(), Some(uploader.clone())));
     let admin_api = tokio::spawn(admin::serve_admin_api(shared_state.clone()));
 
     // 5. Replication loop — the only part that needs a primary; it retries itself.
@@ -100,6 +119,7 @@ pub(crate) async fn run(
             seg_size,
             shared_state,
             shutdown,
+            uploader,
         )
         .run(recovery_lsn)
     })

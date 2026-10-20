@@ -69,6 +69,11 @@ pub(crate) struct SharedState {
     pub archive_api_inprogress: AtomicU64,
     /// Highest LSN known durable in the archive by either this listener or the primary.
     pub archived_gate: AtomicU64,
+    /// TCP_USER_TIMEOUT on the replication socket. WRITER: startup.
+    pub tcp_user_timeout_secs: AtomicU64,
+    /// Frontier a predecessor stamped, served while our disk holds less.
+    /// `0` = none. WRITER: startup. READER: control API.
+    pub stamp_frontier: AtomicU64,
     /// Timestamp the current replication session started; `0` = never streamed.
     pub stream_up_since_ms: AtomicU64,
     /// Timestamp of the last heartbeat from inside the session.
@@ -121,6 +126,8 @@ impl Default for SharedState {
             archive_backlog_requested: AtomicBool::new(false),
             archive_api_inprogress: AtomicU64::new(0),
             archived_gate: AtomicU64::new(0),
+            tcp_user_timeout_secs: AtomicU64::new(15),
+            stamp_frontier: AtomicU64::new(0),
             stream_up_since_ms: AtomicU64::new(0),
             sole_acker_since_ms: AtomicU64::new(0),
             sole_acker_ms_total: AtomicU64::new(0),

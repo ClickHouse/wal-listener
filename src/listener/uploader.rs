@@ -9,12 +9,14 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 
 use walrus::compression;
 use walrus::config::Settings as WalrusSettings;
 use walrus::pg;
+use walrus::pg::backup::{format_pg_lsn, parse_pg_lsn};
 use walrus::pg::wal::segment::SegmentName;
 use walrus::storage::{DynStorage, PutIfAbsentOutcome};
 
@@ -39,6 +41,9 @@ enum PutMode {
     Overwrite,
     IfAbsent,
 }
+
+/// Next to `wal_005/` and `dr-tail/`.
+const STAMP_KEY: &str = "listener-state.json";
 
 pub(crate) struct Uploader {
     storage: DynStorage,
@@ -204,6 +209,62 @@ impl Uploader {
             skipped,
             drained,
         })
+    }
+
+    /// Upload `(archived, frontier]`, then stamp how far we acked. What the primary
+    /// archived is in the main archive already.
+    pub(crate) async fn stamp(&self, primary: &str, archived: u64, frontier: u64) -> Result<()> {
+        let (_, delivered) = self.upload_tail(archived, frontier).await?;
+        ensure!(
+            delivered.max(archived) >= frontier,
+            "tail upload stopped at {}",
+            format_pg_lsn(delivered)
+        );
+        let lsn = format_pg_lsn(frontier).to_string();
+        let body = serde_json::to_vec(&serde_json::json!({"primary": primary, "frontier": lsn}))?;
+        let len = body.len() as u64;
+        self.storage
+            .put(STAMP_KEY, Box::pin(std::io::Cursor::new(body)), Some(len))
+            .await
+            .context("put stamp")
+    }
+
+    /// Remove the stamp once acks resume: it no longer bounds them.
+    pub(crate) async fn unstamp(&self) -> Result<()> {
+        // Checked first: deleting a missing object is an error on GCS.
+        if self
+            .storage
+            .exists(STAMP_KEY)
+            .await
+            .context("check stamp")?
+        {
+            self.storage
+                .delete(STAMP_KEY)
+                .await
+                .context("delete stamp")?;
+        }
+        Ok(())
+    }
+
+    /// The frontier a predecessor stamped about `primary`, if the store holds one.
+    pub(crate) async fn stamped_frontier(&self, primary: &str) -> Result<Option<u64>> {
+        if !self
+            .storage
+            .exists(STAMP_KEY)
+            .await
+            .context("check stamp")?
+        {
+            return Ok(None);
+        }
+        let mut raw = Vec::new();
+        let mut body = self.storage.get(STAMP_KEY).await.context("get stamp")?;
+        body.read_to_end(&mut raw).await.context("read stamp")?;
+        let s: serde_json::Value = serde_json::from_slice(&raw).context("parse stamp")?;
+        if s["primary"] != primary {
+            return Ok(None);
+        }
+        let frontier = s["frontier"].as_str().context("stamp has no frontier")?;
+        Ok(Some(parse_pg_lsn(frontier)?))
     }
 
     /// Per-segment PUT shared by both lanes: build the object body once (the
@@ -525,6 +586,69 @@ mod fallback_tests {
             dir.join("store"),
         ));
         Uploader::new(store, WalrusSettings::default(), disk)
+    }
+
+    fn stamp_in(dir: &std::path::Path) -> Option<serde_json::Value> {
+        let raw = std::fs::read(dir.join("store").join(STAMP_KEY)).ok()?;
+        Some(serde_json::from_slice(&raw).unwrap())
+    }
+
+    #[tokio::test]
+    async fn stamp_uploads_the_tail_then_records_its_frontier() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1]); // LSNs 16..32
+        up.stamp("10.0.0.1", 0, 20).await.unwrap();
+        assert!(dir.path().join("store/dr-tail").exists(), "tail first");
+        assert_eq!(
+            stamp_in(dir.path()).unwrap(),
+            serde_json::json!({"primary": "10.0.0.1", "frontier": "0/14"})
+        );
+
+        up.unstamp().await.unwrap();
+        assert!(stamp_in(dir.path()).is_none());
+        up.unstamp().await.unwrap(); // already gone is fine
+    }
+
+    #[tokio::test]
+    async fn a_restart_reads_only_a_stamp_about_its_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1]);
+        assert_eq!(
+            up.stamped_frontier("10.0.0.1").await.unwrap(),
+            None,
+            "no stamp"
+        );
+
+        up.stamp("10.0.0.1", 0, 20).await.unwrap();
+        assert_eq!(up.stamped_frontier("10.0.0.1").await.unwrap(), Some(20));
+        assert_eq!(
+            up.stamped_frontier("10.0.0.2").await.unwrap(),
+            None,
+            "another primary"
+        );
+    }
+
+    #[tokio::test]
+    async fn stamp_writes_nothing_when_the_tail_is_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1]);
+        assert!(
+            up.stamp("10.0.0.1", 0, 40).await.is_err(),
+            "40 is past what we hold"
+        );
+        assert!(stamp_in(dir.path()).is_none());
+    }
+
+    #[tokio::test]
+    async fn stamp_trusts_what_the_primary_already_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1]);
+        up.stamp("10.0.0.1", 32, 20).await.unwrap();
+        assert!(
+            !dir.path().join("store/dr-tail").exists(),
+            "archived WAL isn't re-uploaded"
+        );
+        assert_eq!(stamp_in(dir.path()).unwrap()["frontier"], "0/14");
     }
 
     #[tokio::test]

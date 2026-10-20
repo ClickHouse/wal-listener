@@ -111,7 +111,7 @@ def test_receiver_restarts_and_serves_dr_tail_with_the_primary_down(
         _restore(stack)
 
 
-def test_cold_start_with_no_primary_binds_and_advertises_no_frontier(stack, control):
+def test_cold_start_with_no_primary_binds_and_advertises_no_frontier(stack, control, s3):
     """A receiver holding nothing must still answer, and answer `0/0` rather than
     inventing a frontier from the primary's position (§27) — so a promote cannot be
     gated on WAL we do not have."""
@@ -125,6 +125,8 @@ def test_cold_start_with_no_primary_binds_and_advertises_no_frontier(stack, cont
         time.sleep(5)
         wiped = stack.exec_in("receiver", "sh", "-c", f"rm -rf {PARTIAL_DIR}/*")
         assert wiped.returncode == 0, f"could not wipe retained WAL: {wiped.stderr}"
+        # With no stamp either; a stamp is served instead (test_stamp.py).
+        s3.delete_object(Bucket="walg", Key="cluster/listener-state.json")
         stack.crash("receiver")
         assert wait(lambda: stack.restart_count("receiver") > restarts, timeout=60), (
             "receiver never actually went down — the scenario did not run"

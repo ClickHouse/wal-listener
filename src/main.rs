@@ -27,6 +27,9 @@ use walrus::pg::replication::conn::PgConfig;
 /// `WAL_LISTENER_MAX_RETAINED_BYTES` is unset — wal-g's 10 GiB default.
 const DEFAULT_MAX_RETAINED_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
+/// Default for `WAL_LISTENER_TCP_USER_TIMEOUT_SECS`.
+const DEFAULT_TCP_USER_TIMEOUT_SECS: u64 = 15;
+
 /// Default local partials directory when `WAL_LISTENER_PARTIAL_DIR` is unset —
 /// matches the container volume mount + WORKDIR.
 const DEFAULT_PARTIAL_DIR: &str = "/var/lib/walg/partials";
@@ -112,9 +115,22 @@ impl Cli {
                     .and_then(|v| v.parse::<u64>().ok())
                     .filter(|b| *b > 0)
                     .unwrap_or(DEFAULT_MAX_RETAINED_BYTES);
+                let user_timeout_secs = vars
+                    .get("WAL_LISTENER_TCP_USER_TIMEOUT_SECS")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|s| *s > 0)
+                    .unwrap_or(DEFAULT_TCP_USER_TIMEOUT_SECS);
 
                 // Start the listener.
-                listener::run(&settings, &archive_dir, cfg, slot_name, max_retained_bytes).await
+                listener::run(
+                    &settings,
+                    &archive_dir,
+                    cfg,
+                    slot_name,
+                    max_retained_bytes,
+                    user_timeout_secs,
+                )
+                .await
             })
     }
 }
