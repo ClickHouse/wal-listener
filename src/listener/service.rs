@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 
 use super::admin;
 use super::localstore::{DiskFs, DiskManager, archive_mark};
-use super::replication::WalProcessor;
+use super::replication::{ProcessorConfig, WalProcessor};
 use super::uploader::Uploader;
 use super::{SharedState, WAL_SEGMENT_SIZE, api, control};
 use walrus::config::Settings as WalrusSettings;
@@ -26,9 +26,6 @@ pub(crate) async fn run(
 ) -> Result<()> {
     // Shared services.
     let shared_state = Arc::new(SharedState::default());
-    shared_state
-        .tcp_user_timeout_secs
-        .store(tcp_user_timeout_secs, Ordering::Release);
     // Seed the `SharedState::target_primary` from config
     *shared_state
         .target_primary
@@ -75,9 +72,10 @@ pub(crate) async fn run(
         .store(recovery_lsn.unwrap_or(0), Ordering::Release);
     // An empty-disk restart answers from the stamp its predecessor left about this primary.
     let stamp = uploader.stamped_frontier(&pg_config.host);
+    let mut stamp_frontier = 0;
     match tokio::time::timeout(std::time::Duration::from_secs(5), stamp).await {
         Ok(Ok(Some(f))) if f > recovery_lsn.unwrap_or(0) => {
-            shared_state.stamp_frontier.store(f, Ordering::Release);
+            stamp_frontier = f;
             tracing::info!(
                 target = "wal_receive",
                 "serving the stamped frontier {}",
@@ -106,22 +104,27 @@ pub(crate) async fn run(
         pg_config.clone(),
         disk_manager,
     ));
-    let api = tokio::spawn(api::serve_api(shared_state.clone(), Some(uploader.clone())));
+    let api = tokio::spawn(api::serve_api(
+        shared_state.clone(),
+        Some(uploader.clone()),
+        stamp_frontier,
+    ));
     let admin_api = tokio::spawn(admin::serve_admin_api(shared_state.clone()));
+    let stamper = {
+        let (uploader, shared_state) = (uploader.clone(), shared_state.clone());
+        tokio::spawn(async move { uploader.run_stamper(&shared_state).await })
+    };
 
     // 5. Replication loop — the only part that needs a primary; it retries itself.
     let archive = archive_dir.to_path_buf();
     let recv = tokio::task::spawn_blocking(move || {
-        WalProcessor::new(
-            archive,
-            pg_config,
+        let config = ProcessorConfig {
+            archive_dir: archive,
             slot_name,
             seg_size,
-            shared_state,
-            shutdown,
-            uploader,
-        )
-        .run(recovery_lsn)
+            tcp_user_timeout: std::time::Duration::from_secs(tcp_user_timeout_secs),
+        };
+        WalProcessor::new(config, pg_config, shared_state, shutdown).run(recovery_lsn)
     })
     .await
     .context("join sync receiver thread")?;
@@ -130,5 +133,6 @@ pub(crate) async fn run(
     ctrl_loop.abort();
     api.abort();
     admin_api.abort();
+    stamper.abort();
     recv
 }

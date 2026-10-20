@@ -14,22 +14,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use tokio::runtime::Handle;
+use anyhow::Result;
 
 use super::{STATUS_UPDATE_INTERVAL, SyncReplicationConn, WalEvent, WalRecv};
+use crate::listener::SharedState;
 use crate::listener::localstore::SyncSegmentWriter;
-use crate::listener::{SharedState, Uploader};
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::conn::PgConfig;
 
 /// Backoff between reconnect attempts while a primary is unreachable.
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 
-/// Cap on one stamp: tail upload plus PUT.
-const STAMP_TIMEOUT: Duration = Duration::from_secs(60);
-/// Cap on removing the stamp before a session streams.
-const UNSTAMP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Wait for the stamper to remove an old stamp.
+const UNSTAMP_WAIT: Duration = Duration::from_millis(250);
 
 /// Batch-accumulation window for 2-acker mode: when the standby is the pacing
 /// acker (`sole_acker == false`). Skipped in sole-acker mode.
@@ -113,20 +110,30 @@ pub(crate) struct WalProcessor {
     shutdown: Arc<AtomicBool>,
     /// `SharedState::target_epoch` this loop has applied to `cfg`.
     applied_target_epoch: AtomicU64,
-    /// Uploads the tail and the stamp when the primary is lost
-    uploader: Arc<Uploader>,
+    tcp_user_timeout: Duration,
+}
+
+/// Settings fixed at startup. The primary's `PgConfig` stays apart: re-target changes it.
+pub(crate) struct ProcessorConfig {
+    pub archive_dir: PathBuf,
+    pub slot_name: String,
+    pub seg_size: u64,
+    pub tcp_user_timeout: Duration,
 }
 
 impl WalProcessor {
     pub(crate) fn new(
-        archive_dir: PathBuf,
+        config: ProcessorConfig,
         cfg: PgConfig,
-        slot_name: String,
-        seg_size: u64,
         shared_state: Arc<SharedState>,
         shutdown: Arc<AtomicBool>,
-        uploader: Arc<Uploader>,
     ) -> Self {
+        let ProcessorConfig {
+            archive_dir,
+            slot_name,
+            seg_size,
+            tcp_user_timeout,
+        } = config;
         let applied_target_epoch =
             AtomicU64::new(shared_state.target_primary_epoch.load(Ordering::Acquire));
         Self {
@@ -137,7 +144,7 @@ impl WalProcessor {
             shared_state,
             shutdown,
             applied_target_epoch,
-            uploader,
+            tcp_user_timeout,
         }
     }
 
@@ -153,11 +160,12 @@ impl WalProcessor {
         )?;
 
         let mut last_timeline: Option<u32> = None;
-        // The last session died and no stamp records it yet.
-        let mut lost = false;
-        // The store may hold a stamp (ours, or an earlier run's), so remove it before
-        // acking. Tracked so a reconnect loop doesn't call the store every attempt.
-        let mut stamped = true;
+        let mut stamp_needed = false;
+        let shared = self.shared_state.clone();
+        let (requested, persisted) = (
+            &shared.requested_stamp_frontier,
+            &shared.persisted_stamp_frontier,
+        );
         // Main receiver loop. Re-connect on disconnections or re-target
         // and invoke the a single session loop
         'session: loop {
@@ -181,7 +189,9 @@ impl WalProcessor {
                 self.cfg.host = rt.host;
                 self.cfg.port = rt.port;
                 self.applied_target_epoch.store(epoch, Ordering::Release);
-                lost = false; // a new primary: nothing of its to stamp yet
+                stamp_needed = false; // a new primary: nothing of its to stamp yet
+                // Drop the old primary's pending stamp.
+                requested.store(persisted.load(Ordering::SeqCst), Ordering::SeqCst);
             }
 
             // 2. Connect + ensure the slot; retry with backoff while unreachable.
@@ -195,13 +205,11 @@ impl WalProcessor {
                         self.cfg.port
                     );
                     // No session, so no ack can pass what this stamp records.
-                    if lost {
-                        // A PUT that errors or times out may still land.
-                        stamped = true;
-                        match self.stamp() {
-                            Ok(()) => lost = false,
-                            Err(e) => tracing::warn!(target = "wal_receive", "stamp: {e:#}"),
-                        }
+                    if stamp_needed {
+                        *self.shared_state.stamp_primary.lock().unwrap() = self.cfg.host.clone();
+                        let frontier = self.shared_state.fsyncd_lsn.load(Ordering::Acquire);
+                        requested.store(frontier, Ordering::SeqCst);
+                        stamp_needed = false;
                     }
                     self.sleep_interruptible(RECONNECT_BACKOFF);
                     continue 'session;
@@ -267,16 +275,13 @@ impl WalProcessor {
                 self.shared_state.archived_gate.store(0, Ordering::Release);
             }
 
-            // No acks until the stamp is gone, or it would trail them.
-            if stamped {
-                if let Err(e) = self.block_on(UNSTAMP_TIMEOUT, self.uploader.unstamp()) {
-                    tracing::warn!(target = "wal_receive", "unstamp: {e:#}; retrying");
-                    self.sleep_interruptible(RECONNECT_BACKOFF);
-                    continue 'session;
-                }
-                stamped = false;
+            // Never ack past a stored stamp. SeqCst pairs with the stamper's claim.
+            requested.store(0, Ordering::SeqCst);
+            if persisted.load(Ordering::SeqCst) != 0 {
+                self.sleep_interruptible(UNSTAMP_WAIT);
+                continue 'session;
             }
-            lost = false;
+            stamp_needed = false;
 
             self.shared_state.set_stream_start();
 
@@ -298,7 +303,7 @@ impl WalProcessor {
                     tracing::info!(target = "wal_receive", "connect: re-target requested")
                 }
                 Err(e) => {
-                    lost = true;
+                    stamp_needed = true;
                     tracing::warn!(
                         target = "wal_receive",
                         "stream session ended: {e:#}; reconnecting"
@@ -313,29 +318,6 @@ impl WalProcessor {
         // Graceful shutdown: flush the tail.
         writer.finalize_partial(&self.shared_state.fsyncd_lsn)?;
         Ok(())
-    }
-
-    /// Upload the tail and stamp how far we acked.
-    fn stamp(&self) -> Result<()> {
-        let frontier = self.shared_state.fsyncd_lsn.load(Ordering::Acquire);
-        let archived = self.shared_state.archived_gate.load(Ordering::Acquire);
-        let stamp = self.uploader.stamp(&self.cfg.host, archived, frontier);
-        self.block_on(STAMP_TIMEOUT, stamp)?;
-        let at = format_pg_lsn(frontier);
-        tracing::info!(
-            target = "wal_receive",
-            "primary {} lost: stamped {at}",
-            self.cfg.host
-        );
-        Ok(())
-    }
-
-    /// Run an upload from this blocking thread, bounded so a hung S3 can't stall
-    /// reconnects.
-    fn block_on(&self, limit: Duration, fut: impl Future<Output = Result<()>>) -> Result<()> {
-        Handle::current()
-            .block_on(tokio::time::timeout(limit, fut))
-            .with_context(|| format!("timed out after {limit:?}"))?
     }
 
     /// Open the replication connection and ensure the slot exists.
@@ -361,6 +343,7 @@ impl WalProcessor {
         let mut conn = SyncReplicationConn::connect(
             &self.cfg,
             STATUS_UPDATE_INTERVAL,
+            self.tcp_user_timeout,
             self.shared_state.clone(),
         )?;
         conn.create_physical_replication_slot(&self.slot_name)?;
@@ -652,13 +635,7 @@ mod tests {
             shared_state,
             shutdown: Arc::new(AtomicBool::new(false)),
             applied_target_epoch: AtomicU64::new(0),
-            uploader: Arc::new(Uploader::new(
-                Arc::new(crate::listener::test_support::CreateIfAbsentFs::new(
-                    PathBuf::from("."),
-                )),
-                walrus::config::Settings::default(),
-                crate::listener::localstore::DiskFs::new(PathBuf::from("."), 16),
-            )),
+            tcp_user_timeout: Duration::from_secs(15),
         }
     }
 

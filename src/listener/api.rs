@@ -34,6 +34,8 @@ use super::{SharedState, Uploader};
 pub(crate) struct ApiState {
     pub shared_state: Arc<SharedState>,
     pub uploader: Option<Arc<Uploader>>,
+    /// Frontier a predecessor stamped, served while our disk holds less; `0` = none.
+    pub stamp_frontier: u64,
 }
 
 /// Bind and serve the control API, resolving everything from the environment: the
@@ -44,7 +46,11 @@ pub(crate) struct ApiState {
 /// the spawned task is aborted.
 /// `uploader` is the DR-tail handle when that lane is enabled, else `None`
 /// (`/v1/upload` then reports "not configured").
-pub(crate) async fn serve_api(shared_state: Arc<SharedState>, uploader: Option<Arc<Uploader>>) {
+pub(crate) async fn serve_api(
+    shared_state: Arc<SharedState>,
+    uploader: Option<Arc<Uploader>>,
+    stamp_frontier: u64,
+) {
     // Only the port is configurable; the bind host is fixed at 0.0.0.0.
     let port = std::env::var("WAL_LISTENER_CONTROL_PORT")
         .ok()
@@ -79,6 +85,7 @@ pub(crate) async fn serve_api(shared_state: Arc<SharedState>, uploader: Option<A
     let state = Arc::new(ApiState {
         shared_state,
         uploader,
+        stamp_frontier,
     });
     if let Err(e) = serve(listener, state, tls).await {
         tracing::warn!(target = "sync_replica_api", "control API exited: {e:#}");

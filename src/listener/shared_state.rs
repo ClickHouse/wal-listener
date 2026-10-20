@@ -69,11 +69,11 @@ pub(crate) struct SharedState {
     pub archive_api_inprogress: AtomicU64,
     /// Highest LSN known durable in the archive by either this listener or the primary.
     pub archived_gate: AtomicU64,
-    /// TCP_USER_TIMEOUT on the replication socket. WRITER: startup.
-    pub tcp_user_timeout_secs: AtomicU64,
-    /// Frontier a predecessor stamped, served while our disk holds less.
-    /// `0` = none. WRITER: startup. READER: control API.
-    pub stamp_frontier: AtomicU64,
+    /// `0` = none wanted. WRITER: replication loop.
+    pub requested_stamp_frontier: AtomicU64,
+    /// `0` = none stored, `u64::MAX` = unknown. WRITER: stamper.
+    pub persisted_stamp_frontier: AtomicU64,
+    pub stamp_primary: Mutex<String>,
     /// Timestamp the current replication session started; `0` = never streamed.
     pub stream_up_since_ms: AtomicU64,
     /// Timestamp of the last heartbeat from inside the session.
@@ -126,8 +126,10 @@ impl Default for SharedState {
             archive_backlog_requested: AtomicBool::new(false),
             archive_api_inprogress: AtomicU64::new(0),
             archived_gate: AtomicU64::new(0),
-            tcp_user_timeout_secs: AtomicU64::new(15),
-            stamp_frontier: AtomicU64::new(0),
+            // Unknown: an earlier run's stamp stays until the loop asks.
+            requested_stamp_frontier: AtomicU64::new(u64::MAX),
+            persisted_stamp_frontier: AtomicU64::new(u64::MAX),
+            stamp_primary: Mutex::new(String::new()),
             stream_up_since_ms: AtomicU64::new(0),
             sole_acker_since_ms: AtomicU64::new(0),
             sole_acker_ms_total: AtomicU64::new(0),

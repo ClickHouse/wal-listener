@@ -42,7 +42,7 @@ pub(super) async fn route(
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     let resp = match (req.method(), req.uri().path()) {
         (&Method::GET, "/v1/status") => {
-            let lsn = format_pg_lsn(accepted(&state.shared_state)).to_string();
+            let lsn = format_pg_lsn(accepted(&state)).to_string();
             let target = state
                 .shared_state
                 .target_primary
@@ -64,9 +64,9 @@ pub(super) async fn route(
 }
 
 /// What we vouch for: our fsync frontier, or a predecessor's stamp if higher.
-fn accepted(shared: &SharedState) -> u64 {
-    let fsyncd = shared.fsyncd_lsn.load(Ordering::Acquire);
-    fsyncd.max(shared.stamp_frontier.load(Ordering::Acquire))
+fn accepted(state: &ApiState) -> u64 {
+    let fsyncd = state.shared_state.fsyncd_lsn.load(Ordering::Acquire);
+    fsyncd.max(state.stamp_frontier)
 }
 
 /// Marks a dr-tail upload as in flight for as long as it is being served.
@@ -137,7 +137,7 @@ async fn upload(req: Request<Incoming>, state: &ApiState) -> Response<Full<Bytes
     // CP is ahead of our frontier — report the frontier so it backs off. (Checked
     // before the S3-config gate so a legitimate 409 isn't masked as a 500.)
     let frontier = state.shared_state.fsyncd_lsn.load(Ordering::Acquire);
-    let accepted = accepted(&state.shared_state);
+    let accepted = accepted(state);
     if to_lsn > accepted {
         return json(
             StatusCode::CONFLICT,
@@ -277,6 +277,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state,
             uploader: None,
+            stamp_frontier: 0,
         }))
         .await;
 
@@ -294,11 +295,10 @@ mod tests {
     /// up to it is already uploaded.
     #[tokio::test]
     async fn a_stamp_is_served_while_the_disk_holds_less() {
-        let shared_state = Arc::new(SharedState::default());
-        shared_state.stamp_frontier.store(0x2000, Ordering::Release);
         let addr = serve_state(Arc::new(ApiState {
-            shared_state,
+            shared_state: Arc::new(SharedState::default()),
             uploader: None,
+            stamp_frontier: 0x2000,
         }))
         .await;
         let status: serde_json::Value = reqwest::get(format!("http://{addr}/v1/status"))
@@ -335,6 +335,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: Arc::new(SharedState::default()),
             uploader: None,
+            stamp_frontier: 0,
         }))
         .await;
         let status = reqwest::get(format!("http://{addr}/nope"))
@@ -351,6 +352,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state,
             uploader: None,
+            stamp_frontier: 0,
         }))
         .await;
         let resp = reqwest::Client::new()
@@ -371,6 +373,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: shared_state.clone(),
             uploader: None, // dr-tail S3 disabled
+            stamp_frontier: 0,
         }))
         .await;
         let resp = reqwest::Client::new()
@@ -426,6 +429,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: shared_state.clone(),
             uploader: Some(uploader),
+            stamp_frontier: 0,
         }))
         .await;
 
@@ -452,6 +456,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: Arc::new(SharedState::default()),
             uploader: None,
+            stamp_frontier: 0,
         }))
         .await;
         let resp = reqwest::Client::new()
@@ -470,6 +475,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: shared_state.clone(),
             uploader: None,
+            stamp_frontier: 0,
         }))
         .await;
         let resp = reqwest::Client::new()
@@ -498,6 +504,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: Arc::new(SharedState::default()),
             uploader: None,
+            stamp_frontier: 0,
         }))
         .await;
         let resp = reqwest::Client::new()
