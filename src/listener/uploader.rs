@@ -230,7 +230,7 @@ impl Uploader {
                     .await
                     .map(|()| persisted.store(0, SeqCst))
             } else {
-                let primary = shared.stamp_primary.lock().unwrap().clone();
+                let timeline = shared.stamp_timeline.load(SeqCst);
                 let archived = shared.archived_gate.load(SeqCst);
                 // Mark stored, then recheck: pairs with the loop's clear.
                 let claim = || {
@@ -238,13 +238,13 @@ impl Uploader {
                     shared.requested_stamp_frontier.load(SeqCst) == want
                 };
                 let written = self
-                    .upload_and_write_stamp(&primary, archived, want, claim)
+                    .upload_and_write_stamp(timeline, archived, want, claim)
                     .await;
                 if let Ok(true) = written {
                     let at = format_pg_lsn(want);
                     tracing::info!(
                         target = "wal_receive",
-                        "primary {primary} lost: stamped {at}"
+                        "primary lost: stamped {at} on timeline {timeline}"
                     );
                 }
                 // It may have landed; unknown forces a retry or a delete.
@@ -263,7 +263,7 @@ impl Uploader {
     /// Upload `(archived, frontier]`, then stamp it if `claim` still wants it.
     pub(crate) async fn upload_and_write_stamp(
         &self,
-        primary: &str,
+        timeline: u32,
         archived: u64,
         frontier: u64,
         claim: impl FnOnce() -> bool,
@@ -278,7 +278,7 @@ impl Uploader {
             return Ok(false);
         }
         let lsn = format_pg_lsn(frontier).to_string();
-        let body = serde_json::to_vec(&serde_json::json!({"primary": primary, "frontier": lsn}))?;
+        let body = serde_json::to_vec(&serde_json::json!({"timeline": timeline, "frontier": lsn}))?;
         let len = body.len() as u64;
         self.storage
             .put(STAMP_KEY, Box::pin(std::io::Cursor::new(body)), Some(len))
@@ -304,8 +304,8 @@ impl Uploader {
         Ok(())
     }
 
-    /// The frontier a predecessor stamped about `primary`, if the store holds one.
-    pub(crate) async fn read_stamp(&self, primary: &str) -> Result<Option<u64>> {
+    /// The frontier a predecessor stamped, if the store holds one.
+    pub(crate) async fn read_stamp(&self) -> Result<Option<u64>> {
         let read = async {
             if !self
                 .storage
@@ -319,9 +319,6 @@ impl Uploader {
             let mut body = self.storage.get(STAMP_KEY).await.context("get stamp")?;
             body.read_to_end(&mut raw).await.context("read stamp")?;
             let s: serde_json::Value = serde_json::from_slice(&raw).context("parse stamp")?;
-            if s["primary"] != primary {
-                return Ok(None);
-            }
             let frontier = s["frontier"].as_str().context("stamp has no frontier")?;
             Ok(Some(parse_pg_lsn(frontier)?))
         };
@@ -660,13 +657,11 @@ mod fallback_tests {
     async fn stamp_uploads_the_tail_then_records_its_frontier() {
         let dir = tempfile::tempdir().unwrap();
         let up = uploader_with(dir.path(), &[1]); // LSNs 16..32
-        up.upload_and_write_stamp("10.0.0.1", 0, 20, || true)
-            .await
-            .unwrap();
+        up.upload_and_write_stamp(1, 0, 20, || true).await.unwrap();
         assert!(dir.path().join("store/dr-tail").exists(), "tail first");
         assert_eq!(
             stamp_in(dir.path()).unwrap(),
-            serde_json::json!({"primary": "10.0.0.1", "frontier": "0/14"})
+            serde_json::json!({"timeline": 1, "frontier": "0/14"})
         );
 
         up.remove_stamp().await.unwrap();
@@ -675,20 +670,13 @@ mod fallback_tests {
     }
 
     #[tokio::test]
-    async fn a_restart_reads_only_a_stamp_about_its_primary() {
+    async fn a_restart_reads_the_stamped_frontier() {
         let dir = tempfile::tempdir().unwrap();
         let up = uploader_with(dir.path(), &[1]);
-        assert_eq!(up.read_stamp("10.0.0.1").await.unwrap(), None, "no stamp");
+        assert_eq!(up.read_stamp().await.unwrap(), None, "no stamp");
 
-        up.upload_and_write_stamp("10.0.0.1", 0, 20, || true)
-            .await
-            .unwrap();
-        assert_eq!(up.read_stamp("10.0.0.1").await.unwrap(), Some(20));
-        assert_eq!(
-            up.read_stamp("10.0.0.2").await.unwrap(),
-            None,
-            "another primary"
-        );
+        up.upload_and_write_stamp(1, 0, 20, || true).await.unwrap();
+        assert_eq!(up.read_stamp().await.unwrap(), Some(20));
     }
 
     #[tokio::test]
@@ -696,9 +684,7 @@ mod fallback_tests {
         let dir = tempfile::tempdir().unwrap();
         let up = uploader_with(dir.path(), &[1]);
         assert!(
-            up.upload_and_write_stamp("10.0.0.1", 0, 40, || true)
-                .await
-                .is_err(),
+            up.upload_and_write_stamp(1, 0, 40, || true).await.is_err(),
             "40 is past what we hold"
         );
         assert!(stamp_in(dir.path()).is_none());
@@ -709,9 +695,7 @@ mod fallback_tests {
     async fn the_stamper_leaves_an_earlier_runs_stamp_until_asked() {
         let dir = tempfile::tempdir().unwrap();
         let up = uploader_with(dir.path(), &[1]);
-        up.upload_and_write_stamp("10.0.0.1", 0, 20, || true)
-            .await
-            .unwrap();
+        up.upload_and_write_stamp(1, 0, 20, || true).await.unwrap();
         let shared = SharedState::default();
         let run = up.run_stamper(&shared);
         let _ = tokio::time::timeout(Duration::from_millis(500), run).await;
@@ -734,7 +718,7 @@ mod fallback_tests {
         let dir = tempfile::tempdir().unwrap();
         let up = uploader_with(dir.path(), &[1]);
         let shared = SharedState::default();
-        *shared.stamp_primary.lock().unwrap() = "10.0.0.1".into();
+        shared.stamp_timeline.store(1, SeqCst);
         let checks = async {
             ask(&shared, 20);
             eventually(|| stamp_in(dir.path()).is_some()).await;
@@ -753,7 +737,7 @@ mod fallback_tests {
     async fn a_refused_claim_writes_no_stamp() {
         let dir = tempfile::tempdir().unwrap();
         let up = uploader_with(dir.path(), &[1]);
-        let stamped = up.upload_and_write_stamp("10.0.0.1", 0, 20, || false);
+        let stamped = up.upload_and_write_stamp(1, 0, 20, || false);
         assert!(!stamped.await.unwrap());
         assert!(stamp_in(dir.path()).is_none());
     }
@@ -762,9 +746,7 @@ mod fallback_tests {
     async fn stamp_trusts_what_the_primary_already_archived() {
         let dir = tempfile::tempdir().unwrap();
         let up = uploader_with(dir.path(), &[1]);
-        up.upload_and_write_stamp("10.0.0.1", 32, 20, || true)
-            .await
-            .unwrap();
+        up.upload_and_write_stamp(1, 32, 20, || true).await.unwrap();
         assert!(
             !dir.path().join("store/dr-tail").exists(),
             "archived WAL isn't re-uploaded"

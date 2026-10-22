@@ -23,6 +23,7 @@ pub(crate) async fn run(
     slot_name: String,
     max_retained_bytes: u64,
     tcp_user_timeout_secs: u64,
+    stamp_delay_secs: u64,
 ) -> Result<()> {
     // Shared services.
     let shared_state = Arc::new(SharedState::default());
@@ -70,9 +71,10 @@ pub(crate) async fn run(
     shared_state
         .fsyncd_lsn
         .store(recovery_lsn.unwrap_or(0), Ordering::Release);
-    // An empty-disk restart answers from the stamp its predecessor left about this primary.
+    // An empty-disk restart answers from the stamp its predecessor left. One from an
+    // older timeline is harmless: connecting to the new primary removes it.
     let mut prev_instance_stamp_frontier = 0;
-    match uploader.read_stamp(&pg_config.host).await {
+    match uploader.read_stamp().await {
         Ok(Some(f)) if f > recovery_lsn.unwrap_or(0) => {
             prev_instance_stamp_frontier = f;
             tracing::info!(
@@ -121,6 +123,7 @@ pub(crate) async fn run(
             slot_name,
             seg_size,
             tcp_user_timeout: std::time::Duration::from_secs(tcp_user_timeout_secs),
+            stamp_delay: std::time::Duration::from_secs(stamp_delay_secs),
         };
         WalProcessor::new(config, pg_config, shared_state, shutdown).run(recovery_lsn)
     })

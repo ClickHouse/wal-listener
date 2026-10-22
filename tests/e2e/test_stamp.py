@@ -60,7 +60,7 @@ def test_stamps_when_the_primary_vanishes_and_unstamps_on_return(stack, primary,
     _vanish()
     try:
         s = _wait_stamp(s3)
-        assert s["primary"] == "primary"  # WAL_LISTENER_PRIMARY_HOST
+        assert s["timeline"] >= 1
         assert lsn_to_int(s["frontier"]) >= acked, "the stamp must cover every ack"
         assert s3.list_objects_v2(Bucket="walg", Prefix="cluster/dr-tail/").get("KeyCount", 0) >= 1
     finally:

@@ -76,6 +76,7 @@ environment — there are no positional arguments. Run these steps:
   export WAL_LISTENER_CONTROL_CLIENT_CN=my-control-plane   # pinned client-cert CN (required if the API is on)
   export WAL_LISTENER_MAX_RETAINED_BYTES=$((10 * 1024 * 1024 * 1024))
   export WAL_LISTENER_TCP_USER_TIMEOUT_SECS=15   # a silent primary ends the stream after this
+  export WAL_LISTENER_STAMP_DELAY_SECS=30        # stamp this long after the stream ends
   export WALG_LOG_LEVEL=info
   ```
 - **Start the receiver** (it ensure-creates its slot and joins the quorum):

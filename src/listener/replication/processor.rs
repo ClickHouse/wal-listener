@@ -112,6 +112,7 @@ pub(crate) struct WalProcessor {
     /// `SharedState::target_epoch` this loop has applied to `cfg`.
     applied_target_epoch: AtomicU64,
     tcp_user_timeout: Duration,
+    stamp_delay: Duration,
 }
 
 /// Settings fixed at startup. The primary's `PgConfig` stays apart: re-target changes it.
@@ -120,6 +121,7 @@ pub(crate) struct ProcessorConfig {
     pub slot_name: String,
     pub seg_size: u64,
     pub tcp_user_timeout: Duration,
+    pub stamp_delay: Duration,
 }
 
 impl WalProcessor {
@@ -134,6 +136,7 @@ impl WalProcessor {
             slot_name,
             seg_size,
             tcp_user_timeout,
+            stamp_delay,
         } = config;
         let applied_target_epoch =
             AtomicU64::new(shared_state.target_primary_epoch.load(Ordering::Acquire));
@@ -146,6 +149,7 @@ impl WalProcessor {
             shutdown,
             applied_target_epoch,
             tcp_user_timeout,
+            stamp_delay,
         }
     }
 
@@ -162,6 +166,7 @@ impl WalProcessor {
 
         let mut last_timeline: Option<u32> = None;
         let mut stamp_needed = false;
+        let mut session_lost_at = Instant::now();
         // Main receiver loop. Re-connect on disconnections or re-target
         // and invoke the a single session loop
         'session: loop {
@@ -207,8 +212,11 @@ impl WalProcessor {
                         self.cfg.port
                     );
                     // No session, so no ack can pass what this stamp records.
-                    if stamp_needed {
-                        *self.shared_state.stamp_primary.lock().unwrap() = self.cfg.host.clone();
+                    if stamp_needed && session_lost_at.elapsed() >= self.stamp_delay {
+                        let timeline = last_timeline.unwrap_or_default();
+                        self.shared_state
+                            .stamp_timeline
+                            .store(timeline, Ordering::SeqCst);
                         let frontier = self.shared_state.fsyncd_lsn.load(Ordering::Acquire);
                         self.shared_state
                             .requested_stamp_frontier
@@ -321,6 +329,7 @@ impl WalProcessor {
                 }
                 Err(e) => {
                     stamp_needed = true;
+                    session_lost_at = Instant::now();
                     tracing::warn!(
                         target = "wal_receive",
                         "stream session ended: {e:#}; reconnecting"
@@ -653,6 +662,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             applied_target_epoch: AtomicU64::new(0),
             tcp_user_timeout: Duration::from_secs(15),
+            stamp_delay: Duration::from_secs(30),
         }
     }
 

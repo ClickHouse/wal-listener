@@ -155,6 +155,7 @@ services:
       # Small retention budget so the back-pressure / fallback can be tested
       # (128 MiB = 8 segments).
       WAL_LISTENER_MAX_RETAINED_BYTES: "134217728"
+      WAL_LISTENER_STAMP_DELAY_SECS: "0"
       WALG_LOG_LEVEL: info
     restart: on-failure
     # Run under Docker's init (tini) so wal-listener is not PID 1.

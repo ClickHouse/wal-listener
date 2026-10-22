@@ -6,7 +6,7 @@
 //! (see `sync_pair/docs/sync-replica-controller.md`).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use tokio::sync::Notify;
@@ -75,7 +75,7 @@ pub(crate) struct SharedState {
     pub requested_stamp_frontier: AtomicU64,
     /// `0` = none stored, `u64::MAX` = unknown. WRITER: stamper.
     pub persisted_stamp_frontier: AtomicU64,
-    pub stamp_primary: Mutex<String>,
+    pub stamp_timeline: AtomicU32,
     pub stamp_request_changed: Notify,
     /// Timestamp the current replication session started; `0` = never streamed.
     pub stream_up_since_ms: AtomicU64,
@@ -132,7 +132,7 @@ impl Default for SharedState {
             // Unknown: an earlier run's stamp stays until the loop asks.
             requested_stamp_frontier: AtomicU64::new(u64::MAX),
             persisted_stamp_frontier: AtomicU64::new(u64::MAX),
-            stamp_primary: Mutex::new(String::new()),
+            stamp_timeline: AtomicU32::new(0),
             stamp_request_changed: Notify::new(),
             stream_up_since_ms: AtomicU64::new(0),
             sole_acker_since_ms: AtomicU64::new(0),
