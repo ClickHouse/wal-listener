@@ -25,8 +25,9 @@ use walrus::pg::replication::conn::PgConfig;
 /// Backoff between reconnect attempts while a primary is unreachable.
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 
-/// Wait for the stamper to remove an old stamp.
-const UNSTAMP_WAIT: Duration = Duration::from_millis(250);
+/// Poll for the stamper to remove an old stamp, for up to `UNSTAMP_WAIT`.
+const UNSTAMP_POLL: Duration = Duration::from_millis(25);
+const UNSTAMP_WAIT: Duration = Duration::from_secs(2);
 
 /// Batch-accumulation window for 2-acker mode: when the standby is the pacing
 /// acker (`sole_acker == false`). Skipped in sole-acker mode.
@@ -212,6 +213,7 @@ impl WalProcessor {
                         self.shared_state
                             .requested_stamp_frontier
                             .store(frontier, Ordering::SeqCst);
+                        self.shared_state.stamp_request_changed.notify_one();
                         stamp_needed = false;
                     }
                     self.sleep_interruptible(RECONNECT_BACKOFF);
@@ -282,14 +284,19 @@ impl WalProcessor {
             self.shared_state
                 .requested_stamp_frontier
                 .store(0, Ordering::SeqCst);
-            if self
+            self.shared_state.stamp_request_changed.notify_one();
+            let deadline = Instant::now() + UNSTAMP_WAIT;
+            while self
                 .shared_state
                 .persisted_stamp_frontier
                 .load(Ordering::SeqCst)
                 != 0
             {
-                self.sleep_interruptible(UNSTAMP_WAIT);
-                continue 'session;
+                if Instant::now() >= deadline || self.shutdown_requested() || self.target_changed()
+                {
+                    continue 'session;
+                }
+                self.sleep_interruptible(UNSTAMP_POLL);
             }
             stamp_needed = false;
 

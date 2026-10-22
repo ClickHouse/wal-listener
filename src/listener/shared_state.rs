@@ -9,6 +9,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+use tokio::sync::Notify;
+
 /// Process start, the origin for every `*_ms` stamp in [`SharedState`].
 static STARTED_TIMESTAMP: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 
@@ -74,6 +76,7 @@ pub(crate) struct SharedState {
     /// `0` = none stored, `u64::MAX` = unknown. WRITER: stamper.
     pub persisted_stamp_frontier: AtomicU64,
     pub stamp_primary: Mutex<String>,
+    pub stamp_request_changed: Notify,
     /// Timestamp the current replication session started; `0` = never streamed.
     pub stream_up_since_ms: AtomicU64,
     /// Timestamp of the last heartbeat from inside the session.
@@ -130,6 +133,7 @@ impl Default for SharedState {
             requested_stamp_frontier: AtomicU64::new(u64::MAX),
             persisted_stamp_frontier: AtomicU64::new(u64::MAX),
             stamp_primary: Mutex::new(String::new()),
+            stamp_request_changed: Notify::new(),
             stream_up_since_ms: AtomicU64::new(0),
             sole_acker_since_ms: AtomicU64::new(0),
             sole_acker_ms_total: AtomicU64::new(0),

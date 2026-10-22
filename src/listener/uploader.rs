@@ -47,7 +47,6 @@ enum PutMode {
 
 /// Next to `wal_005/` and `dr-tail/`.
 const STAMP_KEY: &str = "listener-state.json";
-const STAMP_POLL: Duration = Duration::from_millis(200);
 const STAMP_RETRY: Duration = Duration::from_secs(1);
 const READ_STAMP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -217,53 +216,46 @@ impl Uploader {
         })
     }
 
-    /// Make the stored stamp match the replication loop's request.
+    /// Make the stored stamp match the replication loop's request, retrying until it does.
     pub(crate) async fn run_stamper(&self, shared: &SharedState) {
+        let persisted = &shared.persisted_stamp_frontier;
         loop {
             let want = shared.requested_stamp_frontier.load(SeqCst);
-            if want == shared.persisted_stamp_frontier.load(SeqCst) {
-                tokio::time::sleep(STAMP_POLL).await;
-            } else if let Err(e) = self.sync_stamp(shared, want).await {
-                tracing::warn!(target = "wal_receive", "stamp: {e:#}");
-                tokio::time::sleep(STAMP_RETRY).await;
+            if want == persisted.load(SeqCst) {
+                shared.stamp_request_changed.notified().await;
+                continue;
             }
-        }
-    }
-
-    async fn sync_stamp(&self, shared: &SharedState, want: u64) -> Result<()> {
-        let persisted = &shared.persisted_stamp_frontier;
-        if want == 0 {
-            self.remove_stamp().await?;
-            persisted.store(0, SeqCst);
-            return Ok(());
-        }
-        let primary = shared.stamp_primary.lock().unwrap().clone();
-        let archived = shared.archived_gate.load(SeqCst);
-        // Mark stored, then recheck: pairs with the loop's clear.
-        let claim = || {
-            persisted.store(want, SeqCst);
-            shared.requested_stamp_frontier.load(SeqCst) == want
-        };
-        match self
-            .upload_and_write_stamp(&primary, archived, want, claim)
-            .await
-        {
-            Ok(stamped) => {
-                if stamped {
+            let result = if want == 0 {
+                self.remove_stamp()
+                    .await
+                    .map(|()| persisted.store(0, SeqCst))
+            } else {
+                let primary = shared.stamp_primary.lock().unwrap().clone();
+                let archived = shared.archived_gate.load(SeqCst);
+                // Mark stored, then recheck: pairs with the loop's clear.
+                let claim = || {
+                    persisted.store(want, SeqCst);
+                    shared.requested_stamp_frontier.load(SeqCst) == want
+                };
+                let written = self
+                    .upload_and_write_stamp(&primary, archived, want, claim)
+                    .await;
+                if let Ok(true) = written {
                     let at = format_pg_lsn(want);
                     tracing::info!(
                         target = "wal_receive",
                         "primary {primary} lost: stamped {at}"
                     );
                 }
-                Ok(())
-            }
-            Err(e) => {
                 // It may have landed; unknown forces a retry or a delete.
-                if persisted.load(SeqCst) == want {
+                if written.is_err() && persisted.load(SeqCst) == want {
                     persisted.store(u64::MAX, SeqCst);
                 }
-                Err(e)
+                written.map(|_| ())
+            };
+            if let Err(e) = result {
+                tracing::warn!(target = "wal_receive", "stamp: {e:#}");
+                tokio::time::sleep(STAMP_RETRY).await;
             }
         }
     }
@@ -726,33 +718,44 @@ mod fallback_tests {
         assert!(stamp_in(dir.path()).is_some());
     }
 
+    fn ask(shared: &SharedState, want: u64) {
+        shared.requested_stamp_frontier.store(want, SeqCst);
+        shared.stamp_request_changed.notify_one();
+    }
+
+    async fn eventually(done: impl Fn() -> bool) {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     #[tokio::test]
     async fn the_stamper_stamps_then_deletes_on_request() {
         let dir = tempfile::tempdir().unwrap();
         let up = uploader_with(dir.path(), &[1]);
         let shared = SharedState::default();
         *shared.stamp_primary.lock().unwrap() = "10.0.0.1".into();
-        shared.requested_stamp_frontier.store(20, SeqCst);
-        up.sync_stamp(&shared, 20).await.unwrap();
-        assert_eq!(stamp_in(dir.path()).unwrap()["frontier"], "0/14");
-        assert_eq!(shared.persisted_stamp_frontier.load(SeqCst), 20);
-
-        up.sync_stamp(&shared, 0).await.unwrap();
-        assert!(stamp_in(dir.path()).is_none());
-        assert_eq!(shared.persisted_stamp_frontier.load(SeqCst), 0);
+        let checks = async {
+            ask(&shared, 20);
+            eventually(|| stamp_in(dir.path()).is_some()).await;
+            assert_eq!(stamp_in(dir.path()).unwrap()["frontier"], "0/14");
+            ask(&shared, 0);
+            eventually(|| shared.persisted_stamp_frontier.load(SeqCst) == 0).await;
+            assert!(stamp_in(dir.path()).is_none());
+        };
+        tokio::select! {
+            _ = up.run_stamper(&shared) => unreachable!(),
+            r = tokio::time::timeout(Duration::from_secs(5), checks) => r.unwrap(),
+        }
     }
 
-    /// Cleared before the PUT: nothing is written, and acks still wait.
     #[tokio::test]
-    async fn a_request_cleared_before_the_put_is_never_stamped() {
+    async fn a_refused_claim_writes_no_stamp() {
         let dir = tempfile::tempdir().unwrap();
         let up = uploader_with(dir.path(), &[1]);
-        let shared = SharedState::default();
-        *shared.stamp_primary.lock().unwrap() = "10.0.0.1".into();
-        shared.requested_stamp_frontier.store(0, SeqCst);
-        up.sync_stamp(&shared, 20).await.unwrap();
+        let stamped = up.upload_and_write_stamp("10.0.0.1", 0, 20, || false);
+        assert!(!stamped.await.unwrap());
         assert!(stamp_in(dir.path()).is_none());
-        assert_ne!(shared.persisted_stamp_frontier.load(SeqCst), 0);
     }
 
     #[tokio::test]
