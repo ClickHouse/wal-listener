@@ -71,20 +71,18 @@ pub(crate) async fn run(
         .fsyncd_lsn
         .store(recovery_lsn.unwrap_or(0), Ordering::Release);
     // An empty-disk restart answers from the stamp its predecessor left about this primary.
-    let stamp = uploader.stamped_frontier(&pg_config.host);
-    let mut stamp_frontier = 0;
-    match tokio::time::timeout(std::time::Duration::from_secs(5), stamp).await {
-        Ok(Ok(Some(f))) if f > recovery_lsn.unwrap_or(0) => {
-            stamp_frontier = f;
+    let mut prev_instance_stamp_frontier = 0;
+    match uploader.read_stamp(&pg_config.host).await {
+        Ok(Some(f)) if f > recovery_lsn.unwrap_or(0) => {
+            prev_instance_stamp_frontier = f;
             tracing::info!(
                 target = "wal_receive",
                 "serving the stamped frontier {}",
                 format_pg_lsn(f)
             );
         }
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => tracing::warn!(target = "wal_receive", "read stamp: {e:#}"),
-        Err(_) => tracing::warn!(target = "wal_receive", "read stamp: timed out"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(target = "wal_receive", "read stamp: {e:#}"),
     }
     let archived_lsn = archive_mark::read(archive_dir).await;
     shared_state
@@ -107,7 +105,7 @@ pub(crate) async fn run(
     let api = tokio::spawn(api::serve_api(
         shared_state.clone(),
         Some(uploader.clone()),
-        stamp_frontier,
+        prev_instance_stamp_frontier,
     ));
     let admin_api = tokio::spawn(admin::serve_admin_api(shared_state.clone()));
     let stamper = {

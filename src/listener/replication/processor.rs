@@ -161,11 +161,6 @@ impl WalProcessor {
 
         let mut last_timeline: Option<u32> = None;
         let mut stamp_needed = false;
-        let shared = self.shared_state.clone();
-        let (requested, persisted) = (
-            &shared.requested_stamp_frontier,
-            &shared.persisted_stamp_frontier,
-        );
         // Main receiver loop. Re-connect on disconnections or re-target
         // and invoke the a single session loop
         'session: loop {
@@ -191,7 +186,13 @@ impl WalProcessor {
                 self.applied_target_epoch.store(epoch, Ordering::Release);
                 stamp_needed = false; // a new primary: nothing of its to stamp yet
                 // Drop the old primary's pending stamp.
-                requested.store(persisted.load(Ordering::SeqCst), Ordering::SeqCst);
+                let persisted = self
+                    .shared_state
+                    .persisted_stamp_frontier
+                    .load(Ordering::SeqCst);
+                self.shared_state
+                    .requested_stamp_frontier
+                    .store(persisted, Ordering::SeqCst);
             }
 
             // 2. Connect + ensure the slot; retry with backoff while unreachable.
@@ -208,7 +209,9 @@ impl WalProcessor {
                     if stamp_needed {
                         *self.shared_state.stamp_primary.lock().unwrap() = self.cfg.host.clone();
                         let frontier = self.shared_state.fsyncd_lsn.load(Ordering::Acquire);
-                        requested.store(frontier, Ordering::SeqCst);
+                        self.shared_state
+                            .requested_stamp_frontier
+                            .store(frontier, Ordering::SeqCst);
                         stamp_needed = false;
                     }
                     self.sleep_interruptible(RECONNECT_BACKOFF);
@@ -275,9 +278,16 @@ impl WalProcessor {
                 self.shared_state.archived_gate.store(0, Ordering::Release);
             }
 
-            // Never ack past a stored stamp. SeqCst pairs with the stamper's claim.
-            requested.store(0, Ordering::SeqCst);
-            if persisted.load(Ordering::SeqCst) != 0 {
+            // Remove the stamp and wait for it to be removed before acking.
+            self.shared_state
+                .requested_stamp_frontier
+                .store(0, Ordering::SeqCst);
+            if self
+                .shared_state
+                .persisted_stamp_frontier
+                .load(Ordering::SeqCst)
+                != 0
+            {
                 self.sleep_interruptible(UNSTAMP_WAIT);
                 continue 'session;
             }
