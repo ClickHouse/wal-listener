@@ -288,7 +288,7 @@ impl WalProcessor {
                 self.shared_state.archived_gate.store(0, Ordering::Release);
             }
 
-            // Remove the stamp and wait for it to be removed before acking.
+            // 5. Remove the stamp and wait for it to be removed before acking.
             self.shared_state
                 .requested_stamp_frontier
                 .store(0, Ordering::SeqCst);
@@ -310,7 +310,7 @@ impl WalProcessor {
 
             self.shared_state.set_stream_start();
 
-            // 5. Re-point the writer to the new timeline
+            // 6. Re-point the writer to the new timeline
             let mut next_start = start;
             writer.reset_for_timeline(timeline, next_start);
             tracing::info!(
@@ -321,7 +321,7 @@ impl WalProcessor {
                 format_pg_lsn(next_start),
             );
 
-            // 6. Stream until the session ends, then loop to reconnect.
+            // 7. Stream until the session ends, then loop to reconnect.
             match self.run_session(&mut conn, &mut writer, &mut timeline, &mut next_start) {
                 Ok(SessionEnd::Shutdown) => break 'session,
                 Ok(SessionEnd::Retarget) => {
@@ -337,7 +337,7 @@ impl WalProcessor {
                 }
             }
 
-            // 7. Retain the in-flight partial.
+            // 8. Retain the in-flight partial.
             writer.finalize_partial(&self.shared_state.fsyncd_lsn)?;
         }
 

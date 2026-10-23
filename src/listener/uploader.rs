@@ -220,12 +220,12 @@ impl Uploader {
     pub(crate) async fn run_stamper(&self, shared: &SharedState) {
         let persisted = &shared.persisted_stamp_frontier;
         loop {
-            let want = shared.requested_stamp_frontier.load(SeqCst);
-            if want == persisted.load(SeqCst) {
+            let requested = shared.requested_stamp_frontier.load(SeqCst);
+            if requested == persisted.load(SeqCst) {
                 shared.stamp_request_changed.notified().await;
                 continue;
             }
-            let result = if want == 0 {
+            let result = if requested == 0 {
                 self.remove_stamp()
                     .await
                     .map(|()| persisted.store(0, SeqCst))
@@ -234,21 +234,21 @@ impl Uploader {
                 let archived = shared.archived_gate.load(SeqCst);
                 // Mark stored, then recheck: pairs with the loop's clear.
                 let claim = || {
-                    persisted.store(want, SeqCst);
-                    shared.requested_stamp_frontier.load(SeqCst) == want
+                    persisted.store(requested, SeqCst);
+                    shared.requested_stamp_frontier.load(SeqCst) == requested
                 };
                 let written = self
-                    .upload_and_write_stamp(timeline, archived, want, claim)
+                    .upload_and_write_stamp(timeline, archived, requested, claim)
                     .await;
                 if let Ok(true) = written {
-                    let at = format_pg_lsn(want);
+                    let at = format_pg_lsn(requested);
                     tracing::info!(
                         target = "wal_receive",
                         "primary lost: stamped {at} on timeline {timeline}"
                     );
                 }
                 // It may have landed; unknown forces a retry or a delete.
-                if written.is_err() && persisted.load(SeqCst) == want {
+                if written.is_err() && persisted.load(SeqCst) == requested {
                     persisted.store(u64::MAX, SeqCst);
                 }
                 written.map(|_| ())
@@ -702,8 +702,8 @@ mod fallback_tests {
         assert!(stamp_in(dir.path()).is_some());
     }
 
-    fn ask(shared: &SharedState, want: u64) {
-        shared.requested_stamp_frontier.store(want, SeqCst);
+    fn ask(shared: &SharedState, requested: u64) {
+        shared.requested_stamp_frontier.store(requested, SeqCst);
         shared.stamp_request_changed.notify_one();
     }
 
