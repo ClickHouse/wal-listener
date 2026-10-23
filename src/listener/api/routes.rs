@@ -42,8 +42,7 @@ pub(super) async fn route(
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     let resp = match (req.method(), req.uri().path()) {
         (&Method::GET, "/v1/status") => {
-            let lsn =
-                format_pg_lsn(state.shared_state.fsyncd_lsn.load(Ordering::Acquire)).to_string();
+            let lsn = format_pg_lsn(accepted(&state)).to_string();
             let target = state
                 .shared_state
                 .target_primary
@@ -62,6 +61,12 @@ pub(super) async fn route(
         _ => json(StatusCode::NOT_FOUND, serde_json::json!({})),
     };
     Ok(resp)
+}
+
+/// What we vouch for: our fsync frontier, or a predecessor's stamp if higher.
+fn accepted(state: &ApiState) -> u64 {
+    let fsyncd = state.shared_state.fsyncd_lsn.load(Ordering::Acquire);
+    fsyncd.max(state.prev_instance_stamp_frontier)
 }
 
 /// Marks a dr-tail upload as in flight for as long as it is being served.
@@ -132,11 +137,23 @@ async fn upload(req: Request<Incoming>, state: &ApiState) -> Response<Full<Bytes
     // CP is ahead of our frontier — report the frontier so it backs off. (Checked
     // before the S3-config gate so a legitimate 409 isn't masked as a 500.)
     let frontier = state.shared_state.fsyncd_lsn.load(Ordering::Acquire);
-    if to_lsn > frontier {
+    let accepted = frontier.max(state.prev_instance_stamp_frontier);
+    if to_lsn > accepted {
         return json(
             StatusCode::CONFLICT,
             serde_json::json!({
-                "lastAcceptedLsn": format_pg_lsn(frontier).to_string(),
+                "lastAcceptedLsn": format_pg_lsn(accepted).to_string(),
+            }),
+        );
+    }
+    // Past our own disk but within the stamp: the predecessor uploaded it before stamping.
+    if to_lsn > frontier {
+        return json(
+            StatusCode::OK,
+            serde_json::json!({
+                "pushedThroughLsn": format_pg_lsn(to_lsn).to_string(),
+                "segments": 0,
+                "archiveRequested": false,
             }),
         );
     }
@@ -260,6 +277,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state,
             uploader: None,
+            prev_instance_stamp_frontier: 0,
         }))
         .await;
 
@@ -273,11 +291,51 @@ mod tests {
         assert_eq!(v["lastAcceptedLsn"], "0/16B3750");
     }
 
+    /// An empty-disk restart vouches for its predecessor's stamp, and the tail
+    /// up to it is already uploaded.
+    #[tokio::test]
+    async fn a_stamp_is_served_while_the_disk_holds_less() {
+        let addr = serve_state(Arc::new(ApiState {
+            shared_state: Arc::new(SharedState::default()),
+            uploader: None,
+            prev_instance_stamp_frontier: 0x2000,
+        }))
+        .await;
+        let status: serde_json::Value = reqwest::get(format!("http://{addr}/v1/status"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["lastAcceptedLsn"], "0/2000");
+
+        let upload = |to: &'static str| {
+            reqwest::Client::new()
+                .post(format!("http://{addr}/v1/upload"))
+                .body(format!(r#"{{"toLsn":"{to}"}}"#))
+                .send()
+        };
+        let ok = upload("0/2000").await.unwrap();
+        assert_eq!(ok.status(), 200);
+        assert_eq!(
+            ok.json::<serde_json::Value>().await.unwrap()["pushedThroughLsn"],
+            "0/2000"
+        );
+
+        let past = upload("0/3000").await.unwrap();
+        assert_eq!(past.status(), 409);
+        assert_eq!(
+            past.json::<serde_json::Value>().await.unwrap()["lastAcceptedLsn"],
+            "0/2000"
+        );
+    }
+
     #[tokio::test]
     async fn unknown_path_is_404() {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: Arc::new(SharedState::default()),
             uploader: None,
+            prev_instance_stamp_frontier: 0,
         }))
         .await;
         let status = reqwest::get(format!("http://{addr}/nope"))
@@ -294,6 +352,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state,
             uploader: None,
+            prev_instance_stamp_frontier: 0,
         }))
         .await;
         let resp = reqwest::Client::new()
@@ -314,6 +373,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: shared_state.clone(),
             uploader: None, // dr-tail S3 disabled
+            prev_instance_stamp_frontier: 0,
         }))
         .await;
         let resp = reqwest::Client::new()
@@ -369,6 +429,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: shared_state.clone(),
             uploader: Some(uploader),
+            prev_instance_stamp_frontier: 0,
         }))
         .await;
 
@@ -395,6 +456,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: Arc::new(SharedState::default()),
             uploader: None,
+            prev_instance_stamp_frontier: 0,
         }))
         .await;
         let resp = reqwest::Client::new()
@@ -413,6 +475,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: shared_state.clone(),
             uploader: None,
+            prev_instance_stamp_frontier: 0,
         }))
         .await;
         let resp = reqwest::Client::new()
@@ -441,6 +504,7 @@ mod tests {
         let addr = serve_state(Arc::new(ApiState {
             shared_state: Arc::new(SharedState::default()),
             uploader: None,
+            prev_instance_stamp_frontier: 0,
         }))
         .await;
         let resp = reqwest::Client::new()

@@ -27,5 +27,5 @@ mod query;
 mod stream;
 
 pub(crate) use conn::SyncReplicationConn;
-pub(crate) use processor::WalProcessor;
+pub(crate) use processor::{ProcessorConfig, WalProcessor};
 pub(crate) use stream::{STATUS_UPDATE_INTERVAL, WalEvent, WalRecv};

@@ -25,6 +25,10 @@ use walrus::pg::replication::conn::PgConfig;
 /// Backoff between reconnect attempts while a primary is unreachable.
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 
+/// Poll for the stamper to remove an old stamp, for up to `UNSTAMP_WAIT`.
+const UNSTAMP_POLL: Duration = Duration::from_millis(25);
+const UNSTAMP_WAIT: Duration = Duration::from_secs(2);
+
 /// Batch-accumulation window for 2-acker mode: when the standby is the pacing
 /// acker (`sole_acker == false`). Skipped in sole-acker mode.
 const BATCH_WINDOW: Duration = Duration::from_millis(2);
@@ -107,17 +111,33 @@ pub(crate) struct WalProcessor {
     shutdown: Arc<AtomicBool>,
     /// `SharedState::target_epoch` this loop has applied to `cfg`.
     applied_target_epoch: AtomicU64,
+    tcp_user_timeout: Duration,
+    stamp_delay: Duration,
+}
+
+/// Settings fixed at startup. The primary's `PgConfig` stays apart: re-target changes it.
+pub(crate) struct ProcessorConfig {
+    pub archive_dir: PathBuf,
+    pub slot_name: String,
+    pub seg_size: u64,
+    pub tcp_user_timeout: Duration,
+    pub stamp_delay: Duration,
 }
 
 impl WalProcessor {
     pub(crate) fn new(
-        archive_dir: PathBuf,
+        config: ProcessorConfig,
         cfg: PgConfig,
-        slot_name: String,
-        seg_size: u64,
         shared_state: Arc<SharedState>,
         shutdown: Arc<AtomicBool>,
     ) -> Self {
+        let ProcessorConfig {
+            archive_dir,
+            slot_name,
+            seg_size,
+            tcp_user_timeout,
+            stamp_delay,
+        } = config;
         let applied_target_epoch =
             AtomicU64::new(shared_state.target_primary_epoch.load(Ordering::Acquire));
         Self {
@@ -128,6 +148,8 @@ impl WalProcessor {
             shared_state,
             shutdown,
             applied_target_epoch,
+            tcp_user_timeout,
+            stamp_delay,
         }
     }
 
@@ -143,6 +165,8 @@ impl WalProcessor {
         )?;
 
         let mut last_timeline: Option<u32> = None;
+        let mut stamp_needed = false;
+        let mut session_lost_at = Instant::now();
         // Main receiver loop. Re-connect on disconnections or re-target
         // and invoke the a single session loop
         'session: loop {
@@ -166,6 +190,15 @@ impl WalProcessor {
                 self.cfg.host = rt.host;
                 self.cfg.port = rt.port;
                 self.applied_target_epoch.store(epoch, Ordering::Release);
+                stamp_needed = false; // a new primary: nothing of its to stamp yet
+                // Drop the old primary's pending stamp.
+                let persisted = self
+                    .shared_state
+                    .persisted_stamp_frontier
+                    .load(Ordering::SeqCst);
+                self.shared_state
+                    .requested_stamp_frontier
+                    .store(persisted, Ordering::SeqCst);
             }
 
             // 2. Connect + ensure the slot; retry with backoff while unreachable.
@@ -178,6 +211,19 @@ impl WalProcessor {
                         self.cfg.host,
                         self.cfg.port
                     );
+                    // No session, so no ack can pass what this stamp records.
+                    if stamp_needed && session_lost_at.elapsed() >= self.stamp_delay {
+                        let timeline = last_timeline.unwrap_or_default();
+                        self.shared_state
+                            .stamp_timeline
+                            .store(timeline, Ordering::SeqCst);
+                        let frontier = self.shared_state.fsyncd_lsn.load(Ordering::Acquire);
+                        self.shared_state
+                            .requested_stamp_frontier
+                            .store(frontier, Ordering::SeqCst);
+                        self.shared_state.stamp_request_changed.notify_one();
+                        stamp_needed = false;
+                    }
                     self.sleep_interruptible(RECONNECT_BACKOFF);
                     continue 'session;
                 }
@@ -242,9 +288,29 @@ impl WalProcessor {
                 self.shared_state.archived_gate.store(0, Ordering::Release);
             }
 
+            // 5. Remove the stamp and wait for it to be removed before acking.
+            self.shared_state
+                .requested_stamp_frontier
+                .store(0, Ordering::SeqCst);
+            self.shared_state.stamp_request_changed.notify_one();
+            let deadline = Instant::now() + UNSTAMP_WAIT;
+            while self
+                .shared_state
+                .persisted_stamp_frontier
+                .load(Ordering::SeqCst)
+                != 0
+            {
+                if Instant::now() >= deadline || self.shutdown_requested() || self.target_changed()
+                {
+                    continue 'session;
+                }
+                self.sleep_interruptible(UNSTAMP_POLL);
+            }
+            stamp_needed = false;
+
             self.shared_state.set_stream_start();
 
-            // 5. Re-point the writer to the new timeline
+            // 6. Re-point the writer to the new timeline
             let mut next_start = start;
             writer.reset_for_timeline(timeline, next_start);
             tracing::info!(
@@ -255,19 +321,23 @@ impl WalProcessor {
                 format_pg_lsn(next_start),
             );
 
-            // 6. Stream until the session ends, then loop to reconnect.
+            // 7. Stream until the session ends, then loop to reconnect.
             match self.run_session(&mut conn, &mut writer, &mut timeline, &mut next_start) {
                 Ok(SessionEnd::Shutdown) => break 'session,
                 Ok(SessionEnd::Retarget) => {
                     tracing::info!(target = "wal_receive", "connect: re-target requested")
                 }
-                Err(e) => tracing::warn!(
-                    target = "wal_receive",
-                    "stream session ended: {e:#}; reconnecting"
-                ),
+                Err(e) => {
+                    stamp_needed = true;
+                    session_lost_at = Instant::now();
+                    tracing::warn!(
+                        target = "wal_receive",
+                        "stream session ended: {e:#}; reconnecting"
+                    )
+                }
             }
 
-            // 7. Retain the in-flight partial.
+            // 8. Retain the in-flight partial.
             writer.finalize_partial(&self.shared_state.fsyncd_lsn)?;
         }
 
@@ -299,6 +369,7 @@ impl WalProcessor {
         let mut conn = SyncReplicationConn::connect(
             &self.cfg,
             STATUS_UPDATE_INTERVAL,
+            self.tcp_user_timeout,
             self.shared_state.clone(),
         )?;
         conn.create_physical_replication_slot(&self.slot_name)?;
@@ -590,6 +661,8 @@ mod tests {
             shared_state,
             shutdown: Arc::new(AtomicBool::new(false)),
             applied_target_epoch: AtomicU64::new(0),
+            tcp_user_timeout: Duration::from_secs(15),
+            stamp_delay: Duration::from_secs(30),
         }
     }
 

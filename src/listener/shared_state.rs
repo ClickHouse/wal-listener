@@ -6,8 +6,10 @@
 //! (see `sync_pair/docs/sync-replica-controller.md`).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
+
+use tokio::sync::Notify;
 
 /// Process start, the origin for every `*_ms` stamp in [`SharedState`].
 static STARTED_TIMESTAMP: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
@@ -69,6 +71,12 @@ pub(crate) struct SharedState {
     pub archive_api_inprogress: AtomicU64,
     /// Highest LSN known durable in the archive by either this listener or the primary.
     pub archived_gate: AtomicU64,
+    /// `0` = none wanted. WRITER: replication loop.
+    pub requested_stamp_frontier: AtomicU64,
+    /// `0` = none stored, `u64::MAX` = unknown. WRITER: stamper.
+    pub persisted_stamp_frontier: AtomicU64,
+    pub stamp_timeline: AtomicU32,
+    pub stamp_request_changed: Notify,
     /// Timestamp the current replication session started; `0` = never streamed.
     pub stream_up_since_ms: AtomicU64,
     /// Timestamp of the last heartbeat from inside the session.
@@ -121,6 +129,11 @@ impl Default for SharedState {
             archive_backlog_requested: AtomicBool::new(false),
             archive_api_inprogress: AtomicU64::new(0),
             archived_gate: AtomicU64::new(0),
+            // Unknown: an earlier run's stamp stays until the loop asks.
+            requested_stamp_frontier: AtomicU64::new(u64::MAX),
+            persisted_stamp_frontier: AtomicU64::new(u64::MAX),
+            stamp_timeline: AtomicU32::new(0),
+            stamp_request_changed: Notify::new(),
             stream_up_since_ms: AtomicU64::new(0),
             sole_acker_since_ms: AtomicU64::new(0),
             sole_acker_ms_total: AtomicU64::new(0),

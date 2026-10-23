@@ -8,16 +8,21 @@
 //!   use under control when the primary's archiver stalls.
 
 use std::path::Path;
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 
 use walrus::compression;
 use walrus::config::Settings as WalrusSettings;
 use walrus::pg;
+use walrus::pg::backup::{format_pg_lsn, parse_pg_lsn};
 use walrus::pg::wal::segment::SegmentName;
 use walrus::storage::{DynStorage, PutIfAbsentOutcome};
 
+use super::SharedState;
 use super::localstore::{DiskFs, RetainedSeg, upload_mark};
 
 /// The dedicated DR-tail prefix under the configured object-store prefix.
@@ -39,6 +44,11 @@ enum PutMode {
     Overwrite,
     IfAbsent,
 }
+
+/// Next to `wal_005/` and `dr-tail/`.
+const STAMP_KEY: &str = "listener-state.json";
+const STAMP_RETRY: Duration = Duration::from_secs(1);
+const READ_STAMP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct Uploader {
     storage: DynStorage,
@@ -204,6 +214,117 @@ impl Uploader {
             skipped,
             drained,
         })
+    }
+
+    /// Make the stored stamp match the replication loop's request, retrying until it does.
+    pub(crate) async fn run_stamper(&self, shared: &SharedState) {
+        let persisted = &shared.persisted_stamp_frontier;
+        loop {
+            let requested = shared.requested_stamp_frontier.load(SeqCst);
+            if requested == persisted.load(SeqCst) {
+                shared.stamp_request_changed.notified().await;
+                continue;
+            }
+            let result = if requested == 0 {
+                self.remove_stamp()
+                    .await
+                    .map(|()| persisted.store(0, SeqCst))
+            } else {
+                let timeline = shared.stamp_timeline.load(SeqCst);
+                let archived = shared.archived_gate.load(SeqCst);
+                // Mark stored, then recheck: pairs with the loop's clear.
+                let claim = || {
+                    persisted.store(requested, SeqCst);
+                    shared.requested_stamp_frontier.load(SeqCst) == requested
+                };
+                let written = self
+                    .upload_and_write_stamp(timeline, archived, requested, claim)
+                    .await;
+                if let Ok(true) = written {
+                    let at = format_pg_lsn(requested);
+                    tracing::info!(
+                        target = "wal_receive",
+                        "primary lost: stamped {at} on timeline {timeline}"
+                    );
+                }
+                // It may have landed; unknown forces a retry or a delete.
+                if written.is_err() && persisted.load(SeqCst) == requested {
+                    persisted.store(u64::MAX, SeqCst);
+                }
+                written.map(|_| ())
+            };
+            if let Err(e) = result {
+                tracing::warn!(target = "wal_receive", "stamp: {e:#}");
+                tokio::time::sleep(STAMP_RETRY).await;
+            }
+        }
+    }
+
+    /// Upload `(archived, frontier]`, then stamp it if `claim` still wants it.
+    pub(crate) async fn upload_and_write_stamp(
+        &self,
+        timeline: u32,
+        archived: u64,
+        frontier: u64,
+        claim: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        let (_, delivered) = self.upload_tail(archived, frontier).await?;
+        ensure!(
+            delivered.max(archived) >= frontier,
+            "tail upload stopped at {}",
+            format_pg_lsn(delivered)
+        );
+        if !claim() {
+            return Ok(false);
+        }
+        let lsn = format_pg_lsn(frontier).to_string();
+        let body = serde_json::to_vec(&serde_json::json!({"timeline": timeline, "frontier": lsn}))?;
+        let len = body.len() as u64;
+        self.storage
+            .put(STAMP_KEY, Box::pin(std::io::Cursor::new(body)), Some(len))
+            .await
+            .context("put stamp")?;
+        Ok(true)
+    }
+
+    /// Remove the stamp once acks resume: it no longer bounds them.
+    pub(crate) async fn remove_stamp(&self) -> Result<()> {
+        // Checked first: deleting a missing object is an error on GCS.
+        if self
+            .storage
+            .exists(STAMP_KEY)
+            .await
+            .context("check stamp")?
+        {
+            self.storage
+                .delete(STAMP_KEY)
+                .await
+                .context("delete stamp")?;
+        }
+        Ok(())
+    }
+
+    /// The frontier a predecessor stamped, if the store holds one.
+    pub(crate) async fn read_stamp(&self) -> Result<Option<u64>> {
+        let read = async {
+            if !self
+                .storage
+                .exists(STAMP_KEY)
+                .await
+                .context("check stamp")?
+            {
+                return Ok(None);
+            }
+            let mut raw = Vec::new();
+            let mut body = self.storage.get(STAMP_KEY).await.context("get stamp")?;
+            body.read_to_end(&mut raw).await.context("read stamp")?;
+            let s: serde_json::Value = serde_json::from_slice(&raw).context("parse stamp")?;
+            let frontier = s["frontier"].as_str().context("stamp has no frontier")?;
+            Ok(Some(parse_pg_lsn(frontier)?))
+        };
+        tokio::time::timeout(READ_STAMP_TIMEOUT, read)
+            .await
+            .context("timed out")?
     }
 
     /// Per-segment PUT shared by both lanes: build the object body once (the
@@ -525,6 +646,112 @@ mod fallback_tests {
             dir.join("store"),
         ));
         Uploader::new(store, WalrusSettings::default(), disk)
+    }
+
+    fn stamp_in(dir: &std::path::Path) -> Option<serde_json::Value> {
+        let raw = std::fs::read(dir.join("store").join(STAMP_KEY)).ok()?;
+        Some(serde_json::from_slice(&raw).unwrap())
+    }
+
+    #[tokio::test]
+    async fn stamp_uploads_the_tail_then_records_its_frontier() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1]); // LSNs 16..32
+        up.upload_and_write_stamp(1, 0, 20, || true).await.unwrap();
+        assert!(dir.path().join("store/dr-tail").exists(), "tail first");
+        assert_eq!(
+            stamp_in(dir.path()).unwrap(),
+            serde_json::json!({"timeline": 1, "frontier": "0/14"})
+        );
+
+        up.remove_stamp().await.unwrap();
+        assert!(stamp_in(dir.path()).is_none());
+        up.remove_stamp().await.unwrap(); // already gone is fine
+    }
+
+    #[tokio::test]
+    async fn a_restart_reads_the_stamped_frontier() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1]);
+        assert_eq!(up.read_stamp().await.unwrap(), None, "no stamp");
+
+        up.upload_and_write_stamp(1, 0, 20, || true).await.unwrap();
+        assert_eq!(up.read_stamp().await.unwrap(), Some(20));
+    }
+
+    #[tokio::test]
+    async fn stamp_writes_nothing_when_the_tail_is_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1]);
+        assert!(
+            up.upload_and_write_stamp(1, 0, 40, || true).await.is_err(),
+            "40 is past what we hold"
+        );
+        assert!(stamp_in(dir.path()).is_none());
+    }
+
+    /// An earlier run's stamp stays until the loop asks: empty-disk restarts serve it.
+    #[tokio::test]
+    async fn the_stamper_leaves_an_earlier_runs_stamp_until_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1]);
+        up.upload_and_write_stamp(1, 0, 20, || true).await.unwrap();
+        let shared = SharedState::default();
+        let run = up.run_stamper(&shared);
+        let _ = tokio::time::timeout(Duration::from_millis(500), run).await;
+        assert!(stamp_in(dir.path()).is_some());
+    }
+
+    fn ask(shared: &SharedState, requested: u64) {
+        shared.requested_stamp_frontier.store(requested, SeqCst);
+        shared.stamp_request_changed.notify_one();
+    }
+
+    async fn eventually(done: impl Fn() -> bool) {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_stamper_stamps_then_deletes_on_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1]);
+        let shared = SharedState::default();
+        shared.stamp_timeline.store(1, SeqCst);
+        let checks = async {
+            ask(&shared, 20);
+            eventually(|| stamp_in(dir.path()).is_some()).await;
+            assert_eq!(stamp_in(dir.path()).unwrap()["frontier"], "0/14");
+            ask(&shared, 0);
+            eventually(|| shared.persisted_stamp_frontier.load(SeqCst) == 0).await;
+            assert!(stamp_in(dir.path()).is_none());
+        };
+        tokio::select! {
+            _ = up.run_stamper(&shared) => unreachable!(),
+            r = tokio::time::timeout(Duration::from_secs(5), checks) => r.unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_claim_writes_no_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1]);
+        let stamped = up.upload_and_write_stamp(1, 0, 20, || false);
+        assert!(!stamped.await.unwrap());
+        assert!(stamp_in(dir.path()).is_none());
+    }
+
+    #[tokio::test]
+    async fn stamp_trusts_what_the_primary_already_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader_with(dir.path(), &[1]);
+        up.upload_and_write_stamp(1, 32, 20, || true).await.unwrap();
+        assert!(
+            !dir.path().join("store/dr-tail").exists(),
+            "archived WAL isn't re-uploaded"
+        );
+        assert_eq!(stamp_in(dir.path()).unwrap()["frontier"], "0/14");
     }
 
     #[tokio::test]

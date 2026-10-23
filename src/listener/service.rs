@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 
 use super::admin;
 use super::localstore::{DiskFs, DiskManager, archive_mark};
-use super::replication::WalProcessor;
+use super::replication::{ProcessorConfig, WalProcessor};
 use super::uploader::Uploader;
 use super::{SharedState, WAL_SEGMENT_SIZE, api, control};
 use walrus::config::Settings as WalrusSettings;
@@ -22,6 +22,8 @@ pub(crate) async fn run(
     pg_config: PgConfig,
     slot_name: String,
     max_retained_bytes: u64,
+    tcp_user_timeout_secs: u64,
+    stamp_delay_secs: u64,
 ) -> Result<()> {
     // Shared services.
     let shared_state = Arc::new(SharedState::default());
@@ -69,6 +71,21 @@ pub(crate) async fn run(
     shared_state
         .fsyncd_lsn
         .store(recovery_lsn.unwrap_or(0), Ordering::Release);
+    // An empty-disk restart answers from the stamp its predecessor left. One from an
+    // older timeline is harmless: connecting to the new primary removes it.
+    let mut prev_instance_stamp_frontier = 0;
+    match uploader.read_stamp().await {
+        Ok(Some(f)) if f > recovery_lsn.unwrap_or(0) => {
+            prev_instance_stamp_frontier = f;
+            tracing::info!(
+                target = "wal_receive",
+                "serving the stamped frontier {}",
+                format_pg_lsn(f)
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(target = "wal_receive", "read stamp: {e:#}"),
+    }
     let archived_lsn = archive_mark::read(archive_dir).await;
     shared_state
         .archived_gate
@@ -87,21 +104,28 @@ pub(crate) async fn run(
         pg_config.clone(),
         disk_manager,
     ));
-    let api = tokio::spawn(api::serve_api(shared_state.clone(), Some(uploader)));
+    let api = tokio::spawn(api::serve_api(
+        shared_state.clone(),
+        Some(uploader.clone()),
+        prev_instance_stamp_frontier,
+    ));
     let admin_api = tokio::spawn(admin::serve_admin_api(shared_state.clone()));
+    let stamper = {
+        let (uploader, shared_state) = (uploader.clone(), shared_state.clone());
+        tokio::spawn(async move { uploader.run_stamper(&shared_state).await })
+    };
 
     // 5. Replication loop — the only part that needs a primary; it retries itself.
     let archive = archive_dir.to_path_buf();
     let recv = tokio::task::spawn_blocking(move || {
-        WalProcessor::new(
-            archive,
-            pg_config,
+        let config = ProcessorConfig {
+            archive_dir: archive,
             slot_name,
             seg_size,
-            shared_state,
-            shutdown,
-        )
-        .run(recovery_lsn)
+            tcp_user_timeout: std::time::Duration::from_secs(tcp_user_timeout_secs),
+            stamp_delay: std::time::Duration::from_secs(stamp_delay_secs),
+        };
+        WalProcessor::new(config, pg_config, shared_state, shutdown).run(recovery_lsn)
     })
     .await
     .context("join sync receiver thread")?;
@@ -110,5 +134,6 @@ pub(crate) async fn run(
     ctrl_loop.abort();
     api.abort();
     admin_api.abort();
+    stamper.abort();
     recv
 }

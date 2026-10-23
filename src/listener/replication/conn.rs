@@ -45,6 +45,7 @@ impl SyncReplicationConn {
     pub(crate) fn connect(
         cfg: &PgConfig,
         read_timeout: Duration,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] user_timeout: Duration,
         shared_state: Arc<SharedState>,
     ) -> Result<Self> {
         if cfg.host.starts_with('/') {
@@ -55,6 +56,14 @@ impl SyncReplicationConn {
         }
         let addr = format!("{}:{}", cfg.host, cfg.port);
         let raw = connect_tcp(&addr).with_context(|| format!("connect to {addr}"))?;
+        // A vanished host ends the session in this time, not after ~15 min of retransmits.
+        #[cfg(target_os = "linux")]
+        {
+            let sock = socket2::SockRef::from(&raw);
+            if let Err(e) = sock.set_tcp_user_timeout(Some(user_timeout)) {
+                tracing::warn!(target = "wal_receive", %addr, "set TCP_USER_TIMEOUT failed: {e}");
+            }
+        }
         let (socket, _tls) = maybe_upgrade_sync(raw, &cfg.host, cfg.sslmode, &cfg.tls)
             .with_context(|| format!("tls negotiation against {addr}"))?;
         // Disable Nagle so the small status ack every commit blocks on isn't
