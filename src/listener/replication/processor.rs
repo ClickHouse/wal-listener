@@ -2,10 +2,11 @@
 //! → write it to the local segment file → `fdatasync` → ack the flushed LSN.
 //!
 //! Operates in 2 modes (controlled by control loop):
-//! - Regular (batch) mode - Buffer BATCH_WINDOW of WAL for a single fsync,
-//!   reports flushed LSN after fsync (up to BATCH_WINDOW additional delay)
+//! - Regular (batch) mode - Buffer the batch window of WAL for a single fsync,
+//!   reports flushed LSN after fsync (up to one window of additional delay)
 //! - Sole quorum acker, fsync every block keeping flushed LSN advance
-//!   without delay for fast primary commit.
+//!   without delay for fast primary commit. The admin API can force batching
+//!   here too, so a busy tenant can't take a shared disk's IOPS.
 //!
 //! Runs in a fully synchronous loop to minimize dispatching overhead.
 
@@ -29,9 +30,18 @@ const RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 const UNSTAMP_POLL: Duration = Duration::from_millis(25);
 const UNSTAMP_WAIT: Duration = Duration::from_secs(2);
 
-/// Batch-accumulation window for 2-acker mode: when the standby is the pacing
-/// acker (`sole_acker == false`). Skipped in sole-acker mode.
-const BATCH_WINDOW: Duration = Duration::from_millis(2);
+/// How long to wait for more frames before the fsync, or `None` to fsync now.
+fn batch_window(state: &SharedState) -> Option<Duration> {
+    let b = state.batching();
+    let ms = if !state.sole_acker.load(Ordering::Relaxed) {
+        b.window_ms
+    } else if b.force_sole_acker {
+        b.sole_acker_window_ms
+    } else {
+        return None;
+    };
+    Some(Duration::from_millis(ms.into()))
+}
 
 /// Round an LSN down to its segment boundary.
 fn align(lsn: u64, seg_size: u64) -> u64 {
@@ -76,7 +86,7 @@ static BATCH_LOG_FSYNCS: AtomicU64 = AtomicU64::new(0);
 static BATCH_LOG_FRAMES: AtomicU64 = AtomicU64::new(0);
 const BATCH_STATS_EVERY: u64 = 32768;
 
-fn record_batch_stats(frames: u64, sole_acker: bool) {
+fn record_batch_stats(frames: u64, sole_acker: bool, window_ms: u64) {
     let tf = BATCH_FRAMES.fetch_add(frames, Ordering::Relaxed) + frames;
     let tb = BATCH_FSYNCS.fetch_add(1, Ordering::Relaxed) + 1;
     if tb.is_multiple_of(BATCH_STATS_EVERY) {
@@ -84,7 +94,7 @@ fn record_batch_stats(frames: u64, sole_acker: bool) {
         let lb = BATCH_LOG_FSYNCS.swap(tb, Ordering::Relaxed);
         tracing::info!(
             target = "wal_receive",
-            "batch_stats recent_frames_per_fsync={:.2} sole_acker={sole_acker}",
+            "batch_stats recent_frames_per_fsync={:.2} sole_acker={sole_acker} window_ms={window_ms}",
             (tf - lf) as f64 / (tb - lb).max(1) as f64,
         );
     }
@@ -454,6 +464,7 @@ impl WalProcessor {
                     record_batch_stats(
                         frames,
                         self.shared_state.sole_acker.load(Ordering::Relaxed),
+                        batch_window(&self.shared_state).map_or(0, |w| w.as_millis() as u64),
                     );
                 }
             }
@@ -462,7 +473,7 @@ impl WalProcessor {
 
     /// Accumulate a group-fsync batch:
     /// - drain everything already buffered
-    /// - wait up to [`BATCH_WINDOW`] in batch mode (not as sole acker)
+    /// - wait up to the batch window, unless the sole acker isn't batching
     ///
     /// Returns the event that ended accumulation
     fn process_batch(
@@ -485,15 +496,15 @@ impl WalProcessor {
             }
         }
 
-        // Sole-acker: every commit blocks on our ack, so we fsync per frame — there is
-        // no window to wait in. Report "no more frames" so the caller flushes now.
-        if self.shared_state.sole_acker.load(Ordering::Relaxed) {
+        // Sole-acker: every commit blocks on our ack, so we fsync per frame unless
+        // batching is forced. Report "no more frames" so the caller flushes now.
+        let Some(window) = batch_window(&self.shared_state) else {
             return Ok(WalRecv::Timeout);
-        }
+        };
 
         // Batch mode
-        let deadline = Instant::now() + BATCH_WINDOW;
-        conn.set_read_timeout(BATCH_WINDOW)?;
+        let deadline = Instant::now() + window;
+        conn.set_read_timeout(window)?;
         let buffer_result = loop {
             if Instant::now() >= deadline {
                 break WalRecv::Timeout;
@@ -546,6 +557,19 @@ mod tests {
 
     const SEG: u64 = 16;
     const CAP: u64 = CATCHUP_CAP_SEGMENTS * SEG;
+
+    #[test]
+    fn the_sole_acker_batches_only_when_forced() {
+        let st = SharedState::default();
+        st.update_batching(|b| b.sole_acker_window_ms = 10);
+        assert_eq!(batch_window(&st), Some(Duration::from_millis(2)));
+
+        st.sole_acker.store(true, Ordering::Relaxed);
+        assert_eq!(batch_window(&st), None);
+
+        st.update_batching(|b| b.force_sole_acker = true);
+        assert_eq!(batch_window(&st), Some(Duration::from_millis(10)));
+    }
 
     /// Both loops follow the target by comparing epochs rather than consuming a
     /// one-shot slot -- a slot would leave whichever loop read second on the old host.
