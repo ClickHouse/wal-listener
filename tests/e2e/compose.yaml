@@ -1,4 +1,4 @@
-# wal-listener E2E: MinIO (S3) + a PG18 sync pair (primary + streaming
+# wal-listener E2E: RustFS (S3) + a PG18 sync pair (primary + streaming
 # standby) + the wal-listener receiver, all on the same docker network.
 #
 # conftest.py builds the images before `docker compose up` (the receiver from the
@@ -9,7 +9,7 @@
 name: walg-e2e
 
 x-s3-env:
-  # walrus (archive_command) + the receiver both talk to MinIO via these.
+  # walrus (archive_command) + the receiver both talk to RustFS via these.
   &s3-env
   AWS_ACCESS_KEY_ID: walg
   AWS_SECRET_ACCESS_KEY: walg-secret
@@ -159,7 +159,7 @@ services:
       WALG_LOG_LEVEL: info
     restart: on-failure
     # Run under Docker's init (tini) so wal-listener is not PID 1.
-    # allows testiing crash using pkill
+    # allows testing crash using pkill
     init: true
     volumes:
       - certs:/etc/walg/tls:ro

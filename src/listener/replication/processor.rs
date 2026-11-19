@@ -4,10 +4,10 @@
 //! Operates in 2 modes (controlled by control loop):
 //! - Regular (batch) mode - Buffer BATCH_WINDOW of WAL for a single fsync,
 //!   reports flushed LSN after fsync (up to BATCH_WINDOW additional delay)
-//! - Sole quorum acker, fsync' every blockm keeping flushed LSN advance
+//! - Sole quorum acker, fsync every block keeping flushed LSN advance
 //!   without delay for fast primary commit.
 //!
-//! Runs in a fully synchnronous loop to minimize dispatching overhead.
+//! Runs in a fully synchronous loop to minimize dispatching overhead.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -109,7 +109,7 @@ pub(crate) struct WalProcessor {
     shared_state: Arc<SharedState>,
     /// SIGINT/SIGTERM flag to terminate the hot loop
     shutdown: Arc<AtomicBool>,
-    /// `SharedState::target_epoch` this loop has applied to `cfg`.
+    /// `SharedState::target_primary_epoch` this loop has applied to `cfg`.
     applied_target_epoch: AtomicU64,
     tcp_user_timeout: Duration,
     stamp_delay: Duration,
@@ -168,7 +168,7 @@ impl WalProcessor {
         let mut stamp_needed = false;
         let mut session_lost_at = Instant::now();
         // Main receiver loop. Re-connect on disconnections or re-target
-        // and invoke the a single session loop
+        // and invoke a single session loop
         'session: loop {
             if self.shutdown_requested() {
                 break 'session;
@@ -346,7 +346,6 @@ impl WalProcessor {
         Ok(())
     }
 
-    /// Open the replication connection and ensure the slot exists.
     /// Whether `/v1/connect` has published a target newer than the one in `cfg`.
     /// An atomic load, so the recv tick and the backoff sleep can check it without
     /// taking the target lock.
@@ -357,6 +356,7 @@ impl WalProcessor {
             != self.applied_target_epoch.load(Ordering::Acquire)
     }
 
+    /// Open the replication connection and ensure the slot exists.
     fn connect(&self) -> Result<SyncReplicationConn> {
         tracing::info!(
             target = "wal_receive",
@@ -441,7 +441,7 @@ impl WalProcessor {
                     let mut frames = 1u64;
 
                     // Accumulate the rest of the batch, saving the last event from
-                    // the stresm for the next outer loop iteration.
+                    // the stream for the next outer loop iteration.
                     pending_event =
                         Some(self.process_batch(conn, writer, write, flush, &mut frames)?);
 
@@ -462,7 +462,7 @@ impl WalProcessor {
 
     /// Accumulate a group-fsync batch:
     /// - drain everything already buffered
-    /// - wait up to [`BATCH_WINDOW`] in the sole acker mode
+    /// - wait up to [`BATCH_WINDOW`] in batch mode (not as sole acker)
     ///
     /// Returns the event that ended accumulation
     fn process_batch(

@@ -56,7 +56,7 @@ pub(crate) async fn run(
         max_retained_bytes,
     ));
 
-    // 2. Install the SIGINT/SIGTERM handler. Receiver loop pools shutdown boolean
+    // 2. Install the SIGINT/SIGTERM handler. Receiver loop polls the shutdown flag.
     let shutdown = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register(sig, shutdown.clone())

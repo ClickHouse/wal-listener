@@ -68,8 +68,8 @@ const OID_COMMON_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3"
 /// cert freely as long as the new cert keeps the same CN and still chains to the
 /// configured client CA. rustls has no built-in client-name check (it only checks
 /// server names, SAN-only, in the other direction), so this is the standard
-/// custom-verifier extension point. The client CA is already per-resource, so
-/// this is defense-in-depth: it rejects any other identity that CA might sign.
+/// custom-verifier extension point. It rejects any other identity the client CA
+/// might sign.
 #[derive(Debug)]
 struct CnPinningVerifier {
     inner: Arc<dyn rustls::server::danger::ClientCertVerifier>,
@@ -159,7 +159,7 @@ impl rustls::server::danger::ClientCertVerifier for CnPinningVerifier {
 /// `rustls_pemfile` wrappers directly rather than borrowing wal-rus's PG-client
 /// TLS loaders — no cross-crate coupling for ~30 LOC. (The genuinely non-trivial
 /// TLS reuse — `build_client_config` + the libpq sslmode verifiers — stays in
-/// `walrus` and is used by the sync replication path in `crate::listener::conn`.)
+/// `walrus` and is used by the sync replication path in `crate::listener::replication::conn`.)
 fn load_cert_chain(path: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
     let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
     let certs = rustls_pemfile::certs(&mut reader)

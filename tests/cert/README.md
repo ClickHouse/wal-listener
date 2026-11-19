@@ -5,7 +5,7 @@ mTLS). Test-only: the CA key is unencrypted and generated on demand; never reuse
 
 ## Spec
 
-`gen-certs.sh` produces, into `out/` (gitignored), a root CA and two leaf certs signed
+`gen-certs.sh` produces, into `out/` (gitignored), a root CA and four leaf certs signed
 by it. The x509 v3 extensions are the "spec", in `openssl/`:
 
 | file | subject | usage (`openssl/*.cnf`) | used by |
@@ -13,6 +13,8 @@ by it. The x509 v3 extensions are the "spec", in `openssl/`:
 | `ca.crt` / `ca.key` | `CN=wal-listener-e2e root CA` | CA:TRUE, certSign | signs the leaves; trust root (`PGSSLROOTCERT` / `ssl_ca_file`) |
 | `server.crt` / `server.key` | `CN=wal-listener-e2e-pg` | `serverAuth` + SANs `primary,standby,receiver,localhost,127.0.0.1` | primary + standby `ssl_cert_file`/`ssl_key_file` |
 | `repl.crt` / `repl.key` | `CN=repl` | `clientAuth` | receiver + standby client identity; PostgreSQL `cert` auth maps **CN → the `repl` role** |
+| `control.crt` / `control.key` | `CN=wal-listener-e2e-control` | `serverAuth` | the receiver's control API (:8444) |
+| `cp.crt` / `cp.key` | `CN=wal-listener-cp` | `clientAuth` | control-API client (the pinned CN) |
 
 One server cert covers primary + standby (they share the pg image). One client cert
 (`CN=repl`) is the identity both the receiver and the standby present — connecting as
@@ -39,5 +41,5 @@ the certs are **baked** into the images (pg → `/etc/pg-tls/`, receiver →
 - **receiver** — `PGSSLMODE=verify-ca` + `PGSSLROOTCERT`/`PGSSLCERT`/`PGSSLKEY` at
   `/etc/walg/tls/`, streaming as `repl` over mTLS.
 
-Control-API mTLS (`WAL_LISTENER_CONTROL_*`) is a later phase; the CA here is the
-natural root to extend with a control server cert + CN-pinned client cert.
+- **control API** — the receiver serves `control.crt` and accepts only `CN=wal-listener-cp`
+  (`WAL_LISTENER_CONTROL_*`).

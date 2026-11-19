@@ -4,8 +4,8 @@
 # PostgreSQL `cert` auth maps to the repl role). Output goes to ./out (gitignored).
 #
 # Idempotent: reuses existing material unless FORCE=1, so re-runs don't churn the
-# Docker build cache. Everything here is TEST-ONLY — the CA key is unencrypted and
-# lives in the repo tree; never reuse it for anything real.
+# Docker build cache. Everything here is TEST-ONLY — the CA key is unencrypted;
+# never reuse it for anything real.
 #
 # Usage: gen-certs.sh [OUTDIR]   (env: FORCE=1 to regenerate, DAYS=N validity)
 set -euo pipefail

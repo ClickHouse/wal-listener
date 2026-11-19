@@ -1,8 +1,7 @@
-//! The sync-replica control API the Ubicloud control plane calls.
+//! The sync-replica control API the control plane calls.
 //!
 //! Lives in the `sync_replica` domain and reads the controller's [`SharedState`]
-//! bridge directly — it never touches `SegmentAccumulator` or the receive
-//! handler. Served on the controller's runtime via `hyper`.
+//! bridge directly — it never touches the receive hot path. Served on the controller's runtime via `hyper`.
 //!
 //! This module owns the generic server orchestration — bind/accept, the per-
 //! connection HTTP/1 driver, and the optional mTLS wrap. The two concerns it
@@ -93,7 +92,7 @@ pub(crate) async fn serve_api(
 
 /// The accept loop: serve the control API on a pre-bound listener until the task
 /// is dropped. One detached connection task each; HTTP/1 with a 10s header-read
-/// timeout (matching the fork's `ReadHeaderTimeout`). `tls = Some(_)` wraps every
+/// timeout. `tls = Some(_)` wraps every
 /// accepted stream in mTLS; `None` serves plain HTTP. Kept as a separate helper
 /// (from [`serve_api`]) so tests can inject an ephemeral listener + test TLS.
 async fn serve(

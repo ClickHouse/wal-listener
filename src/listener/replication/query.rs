@@ -61,8 +61,8 @@ impl SyncReplicationConn {
     }
 
     /// `IDENTIFY_SYSTEM` -> the server's current WAL position (`xlogpos`).
-    /// Used for starting listener to make the decision whether to start streaming from it's last
-    /// position or jumo to the primary current position.
+    /// Used for starting listener to make the decision whether to start streaming from its last
+    /// position or jump to the primary current position.
     pub(crate) fn current_wal_position(&mut self) -> Result<u64> {
         let rows = self.query_rows("IDENTIFY_SYSTEM")?;
         let pos = rows

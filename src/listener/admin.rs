@@ -22,11 +22,11 @@ use tokio::net::TcpListener;
 use super::replication::STATUS_UPDATE_INTERVAL;
 use super::{SharedState, process_ms};
 
-/// How many stable session seconds require to allow movement.
+/// How many stable session seconds are required to allow movement.
 const STABLE_SECS: u64 = 15;
 
 /// How fresh should be stream heartbeat for the replication to be considered healthy.
-/// conted as constant multipled by the regular statius update frequency.
+/// counted as a constant multiplied by the regular status update frequency.
 const LIVENESS_MAX_MS: u64 = 5 * STATUS_UPDATE_INTERVAL.as_millis() as u64;
 
 /// default retry-after reply

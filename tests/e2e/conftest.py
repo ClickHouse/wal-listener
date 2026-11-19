@@ -20,7 +20,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.poolmanager import PoolManager
 
 E2E_DIR = pathlib.Path(__file__).parent
-WAL_LISTENER = E2E_DIR.parent.parent          # /workspaces/wal-listener
+WAL_LISTENER = E2E_DIR.parent.parent          # repo root
 CERT_DIR = WAL_LISTENER / "tests" / "cert"    # test PKI (gen-certs.sh -> out/)
 
 RECEIVER_IMAGE = "walg-e2e/receiver:test"
@@ -146,7 +146,7 @@ class Stack:
 
     def start(self, service: str):
         """Start a previously-stopped container back up (same container, so any baked
-        state — e.g. MinIO's bucket — survives)."""
+        state — e.g. the object store's bucket — survives)."""
         self._dc("start", service)
 
     def crash(self, service: str, proc: str = "wal-listener"):

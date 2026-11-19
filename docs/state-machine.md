@@ -23,7 +23,7 @@ stateDiagram-v2
     }
 
     Streaming --> TimelineSwitch: CopyDone
-    TimelineSwitch --> Streaming: finalize partial (fsync+retain) ·timeline+1 · fetch TIMELINE_HISTORY ·reset to aligned restart
+    TimelineSwitch --> Streaming: finalize partial (fsync+retain) ·timeline+1 · reset to aligned restart
     Streaming --> SessionEnd: stream error / retarget / shutdown
 
     state SessionEnd <<choice>>
@@ -40,7 +40,7 @@ stateDiagram-v2
 - **The reconnect loop never exits the process on a stream break.** A primary loss (or a `connect` re-target) ends the *session*, not the process — so the control-plane's control API stays up and the CP can still drive upload / re-target. 
 The receiver finalizes its partial (so the tail is fsync'd + retained for upload) and reconnects, resuming from `fsyncd_lsn` on the (possibly new) primary.
 - **Durability invariant:** `fsyncd_lsn` is raised — and the flush ack sent — only *after* `fdatasync` returns for the bytes that LSN covers. `finalize_partial` also raises it (the deferred batch is durable on disk after the break), so failover recovery sees everything held.
-- **Signals** (shutdown, retarget) are polled on the recv **timeout** tick, so a continuouslybusy stream is interrupted by the socket read timeout (`STATUS_UPDATE_INTERVAL`).
+- **Signals** (shutdown, retarget) are polled on the recv **timeout** tick, so a continuously busy stream is interrupted by the socket read timeout (`STATUS_UPDATE_INTERVAL`).
 
 ---
 
@@ -55,7 +55,7 @@ The verdict gates the hot path's fsync policy:
 
 ### Sole-acker state switch
 
-- Switch to sole-acker is *eager* (one absent poll, ≤500 ms) to minimize the apparent slowdown one switch.
+- Switch to sole-acker is *eager* (one absent poll, ≤500 ms) to minimize the slowdown on a switch.
 - Switch back to 2-acker is *lazy* (3 sustained good polls) to avoid thrashing on a flapping peer.
 
 

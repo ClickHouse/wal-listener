@@ -71,7 +71,7 @@ pub(crate) struct DiskManager {
     /// to prune above the primary's gate) is read from their on-disk `<seg>.done`
     /// markers via `DiskFs`, so it survives restart.
     disk: DiskFs,
-    /// The S3 upload handle; fallback archival drives its `archive_gap` lane inline
+    /// The S3 upload handle; fallback archival drives its `archive_completed_segments` lane inline
     /// during the sweep when the primary's archiver looks stalled.
     uploader: Arc<Uploader>,
     /// Retained-segment thresholds, sized from the configured max-retained-bytes budget

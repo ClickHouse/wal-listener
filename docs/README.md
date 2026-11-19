@@ -56,7 +56,8 @@ All logic lives under `src/listener/`:
 - `control/` - async control loop and primary connection. coordinating disk management, fallback archival and batch mode change.
 - `localstore/` — Local disk utils and storage manager.
 - `api/` — the mTLS control API the control plane calls.
-- `uploader/` — the S3 upload lanes (DR-tail delivery + fallback archival).
+- `uploader.rs` — the S3 upload lanes (DR-tail delivery + fallback archival).
+- `admin.rs` — the plain-HTTP admin API (metrics, shutdown gate, health).
 - `shared_state.rs` — the lock-free bridge between the async control plane and
   the sync hot path.
 

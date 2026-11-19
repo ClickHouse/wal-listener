@@ -8,7 +8,7 @@
 //!
 //! - [`conn`] — connection establishment (TCP connect, startup, mTLS-only auth) and
 //!   the socket send/recv primitives.
-//! - [`pg_tls_stream`] — the blocking TLS transport ([`SyncStream`] + the SSLRequest
+//! - [`pg_tls_stream`] — the blocking TLS transport ([`pg_tls_stream::SyncStream`] + the SSLRequest
 //!   negotiation) the connection wraps its socket in.
 //! - [`query`] — the replication-protocol commands (`IDENTIFY_SYSTEM`,
 //!   `TIMELINE_HISTORY`, `CREATE_REPLICATION_SLOT`, `START_REPLICATION`, …).
@@ -18,7 +18,7 @@
 //!
 //! The connection is the sync sibling of
 //! [`walrus::pg::replication::conn::ReplicationConn`]; the whole path runs on one OS
-//! thread with direct syscalls — no tokio, no `spawn_blocking`.
+//! thread (started via `spawn_blocking`) with direct syscalls — no async.
 
 mod conn;
 mod pg_tls_stream;

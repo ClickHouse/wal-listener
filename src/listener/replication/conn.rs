@@ -135,9 +135,7 @@ impl SyncReplicationConn {
 
     /// Parse one message out of `rx` if a whole frame is buffered, transparently
     /// swallowing ParameterStatus / NoticeResponse like the async path does. The
-    /// SyncReplica path reads no server params (the version-gated seg-size query
-    /// runs on the async side connection before this loop starts), so they're
-    /// just dropped.
+    /// receive path reads no server params, so they're just dropped.
     pub(super) fn take_parsed(&mut self) -> Result<Option<Message>> {
         loop {
             let Some(msg) = Message::parse(&mut self.rx)? else {

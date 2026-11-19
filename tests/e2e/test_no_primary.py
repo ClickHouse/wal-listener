@@ -73,15 +73,14 @@ def test_receiver_restarts_and_serves_dr_tail_with_the_primary_down(
             "receiver never actually went down — the scenario did not run"
         )
 
-        # 1. It answers at all. This is what §40 broke: the process exited before
-        #    binding, so the frontier was unreadable by construction.
+        # 1. It answers at all: if the process exited before binding, the frontier
+        #    would be unreadable by construction.
         assert wait(lambda: _status(control) is not None, timeout=90), (
             "control API never bound with the primary down — the receiver is "
             "unreachable exactly when the control plane needs its frontier"
         )
 
-        # 2. It stays up. The observed failure was a crash-loop (6 starts / 13 BackOff
-        #    over 3 min), which a single successful probe would not catch.
+        # 2. It stays up: a crash-loop would pass a single successful probe.
         settled = stack.restart_count("receiver")
         time.sleep(20)
         assert stack.restart_count("receiver") == settled, (
@@ -113,7 +112,7 @@ def test_receiver_restarts_and_serves_dr_tail_with_the_primary_down(
 
 def test_cold_start_with_no_primary_binds_and_advertises_no_frontier(stack, control, s3):
     """A receiver holding nothing must still answer, and answer `0/0` rather than
-    inventing a frontier from the primary's position (§27) — so a promote cannot be
+    inventing a frontier from the primary's position — so a promote cannot be
     gated on WAL we do not have."""
     restarts = stack.restart_count("receiver")
     try:
