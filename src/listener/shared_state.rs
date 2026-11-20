@@ -2,8 +2,7 @@
 //!
 //! Lives in its own module so the control loop, the disk manager, and the API are
 //! siblings that read/write this state without any one owning it. Every field is
-//! single-writer, so the hot path uses plain load/store, no locks
-//! (see `sync_pair/docs/sync-replica-controller.md`).
+//! single-writer, so the hot path uses plain load/store, no locks.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -169,7 +168,7 @@ mod tests {
     fn repeating_a_sole_acker_value_does_not_restamp() {
         let st = SharedState::default();
         st.set_sole_acker(true);
-        // Backdate it: a test runs inside the first millisecond, so `now_ms()` is 1
+        // Backdate it: a test runs inside the first millisecond, so `process_ms()` is 1
         // and there is nothing to subtract from.
         const LONG_AGO: u64 = 1_000_000;
         st.sole_acker_since_ms.store(LONG_AGO, Ordering::Release);

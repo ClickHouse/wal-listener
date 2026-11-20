@@ -1,11 +1,11 @@
 """Durability under a down object store — budget back-pressure. The receiver's retention
-budget here is 128 MiB (8 x 16 MiB segments; see compose). With S3 (MinIO) down, the
+budget here is 128 MiB (8 x 16 MiB segments; see compose). With S3 (RustFS) down, the
 primary can't archive and the receiver can neither prune (nothing becomes durable) nor
 fallback-upload, so once retained WAL outgrows the budget the disk manager engages
 back-pressure — pinning the reported ACK so the primary stops recycling rather than
 letting our disk grow unbounded. When S3 returns, the backlog drains and it releases.
 
-MinIO is stopped (connection refused, fast fail) rather than paused (SIGSTOP), so a
+The store is stopped (connection refused, fast fail) rather than paused (SIGSTOP), so a
 fallback-archive attempt errors out promptly instead of hanging the sweep.
 """
 
@@ -36,8 +36,8 @@ def _backpressure_state(stack):
 
 
 def test_backpressure_engages_when_object_store_down_and_releases_after(stack, primary):
-    """Stop MinIO, push well past the 8-segment budget → the disk manager can't prune or
-    fallback-archive, so it pins the ACK (back-pressure ENGAGED). Bring MinIO back → the
+    """Stop the store, push well past the 8-segment budget → the disk manager can't prune or
+    fallback-archive, so it pins the ACK (back-pressure ENGAGED). Bring it back → the
     primary archives the backlog, the receiver prunes below budget, and it releases."""
     try:
         stack.stop("minio")

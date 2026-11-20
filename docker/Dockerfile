@@ -34,8 +34,8 @@ RUN chmod +x /usr/local/bin/wal-receive-entrypoint \
     && chown 10001:10001 /var/lib/walg/partials
 WORKDIR /var/lib/walg/partials
 
-# Least-privilege: run as the unprivileged wallistener user (uid 10001; the operator's
-# securityContext pins the same uid, and the partials dir is chowned to it).
+# Least-privilege: run as the unprivileged wallistener user (uid 10001; pin the same
+# uid in the pod's securityContext, and the partials dir is chowned to it).
 USER wallistener
 
 # Cap glibc to one malloc arena so VSZ stays bounded (kept at the image level, not the
@@ -43,7 +43,7 @@ USER wallistener
 # bypassed, e.g. the E2E receiver).
 ENV MALLOC_ARENA_MAX=1
 
-# No ANSI colour: logs go verbatim to loghouse, where escape codes break search.
+# No ANSI colour: logs go verbatim to the log store, where escape codes break search.
 ENV NO_COLOR=1
 
 ENTRYPOINT ["/usr/local/bin/wal-receive-entrypoint"]

@@ -185,7 +185,7 @@ async fn bounded<T, E: std::fmt::Display>(
 /// Tracks whether a peer sync standby is making progress, deciding whether this
 /// receiver is the sole acker (⇒ per-frame fsync). Eager-demote to sole on an
 /// absent or stale-frozen peer; lazy-credit back after sustained peer progress.
-/// Mirrors the fork's `runSoleAckerPoller`. Pure — no I/O.
+/// Pure — no I/O.
 struct PeerStateTracker {
     staleness_ms: u64,
     sole: bool,

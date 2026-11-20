@@ -1,7 +1,7 @@
 """Phase-0 smoke: prove the substrate before any fault scenarios.
 
 Asserts the receiver joins a real PG18 ANY-1 sync quorum, the primary archives WAL to
-MinIO via `walrus wal-push`, MinIO honors the `If-None-Match: *` conditional PUT the
+the object store via `walrus wal-push`, the store honors the `If-None-Match: *` conditional PUT the
 fallback lane depends on, and the receiver's control API reports an advancing frontier.
 """
 
@@ -38,15 +38,14 @@ def test_primary_archives_to_s3(primary, s3):
     primary.execute("SELECT pg_switch_wal()")
     assert wait(lambda: _archive_count(s3) >= 1, timeout=90), (
         "no WAL segments archived to s3://walg/cluster/wal_005/ — check the primary's "
-        "archive_command (walrus wal-push) and MinIO"
+        "archive_command (walrus wal-push) and the object store"
     )
 
 
 def test_minio_supports_conditional_put(s3):
     """HARD GATE for the fallback lane: wal-rus put_if_absent sends `If-None-Match: *`.
-    First PUT creates; the second must fail 412. If this fails, the pinned MinIO build
-    lacks wildcard conditional-PUT — pin a newer release or switch the S3 fixture to
-    LocalStack (see README)."""
+    First PUT creates; the second must fail 412. If this fails, the pinned store image
+    lacks wildcard conditional-PUT."""
     key = "conditional-put-probe/obj"
     s3.put_object(Bucket="walg", Key=key, Body=b"first", IfNoneMatch="*")
     with pytest.raises(ClientError) as exc:

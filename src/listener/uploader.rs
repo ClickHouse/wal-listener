@@ -150,6 +150,7 @@ impl Uploader {
     /// re-upload it (the marker set is read back from disk).
     ///
     /// `max_segments` bounds the batch so a slow object store can't stall the disk manager's
+    /// prune and back-pressure steps that run after it.
     pub(crate) async fn archive_completed_segments(
         &self,
         last_archived: Option<SegmentName>,
@@ -505,7 +506,7 @@ mod tests {
         // The total-loss shape: a stale low segment (3) left from a prior
         // failover, a pruned hole, then the real tail (10,11,12). from is in 10.
         // An unanchored run from the lowest (3) would stop at the hole → gate 4.
-        // deliverable_run anchors at `from`, dropping 3, and delivers 10..=12.
+        // build_durable_sequence anchors at `from`, dropping 3, and delivers 10..=12.
         let segs = [seg(3), seg(10), seg(11), seg(12)];
         let run = Uploader::build_durable_sequence(&segs, lsn_in(10, 0), lsn_in(12, 4096), SEG);
         let starts: Vec<u64> = run.iter().map(|s| s.name.start_lsn(SEG) / SEG).collect();

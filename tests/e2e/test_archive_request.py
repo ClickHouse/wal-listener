@@ -11,10 +11,10 @@ So `POST /v1/upload` arms `archive_backlog_requested`, and the disk manager's ne
 promotes the backlog into the main archive.
 
 Staging the un-archived backlog, in order:
-  1. stop MinIO       -> the primary's `walrus wal-push` fails, so WAL goes un-archived
+  1. stop the store   -> the primary's `walrus wal-push` fails, so WAL goes un-archived
   2. churn 2 segments -> a small, fresh backlog only the receiver holds durably
   3. PAUSE the primary (SIGSTOP) -> it can never archive that backlog, not even on retry
-  4. start MinIO      -> S3 is reachable again, but only the receiver can use it
+  4. start the store  -> S3 is reachable again, but only the receiver can use it
 
 Freezing the primary is what makes the assertion sound: with it stopped dead, any new
 main-archive object can only be the receiver's. It also mirrors the real trigger (the CP

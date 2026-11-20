@@ -6,7 +6,10 @@ on:
   pull_request:        # covers pushes to a PR branch (synchronize) — one run per push
   workflow_dispatch:
 
-# End-to-end tests (tests/e2e): a docker-compose stack — MinIO (S3) + a PG18
+permissions:
+  contents: read
+
+# End-to-end tests (tests/e2e): a docker-compose stack — RustFS (S3) + a PG18
 # synchronous pair (primary + streaming standby) + the wal-listener receiver — driven
 # by pytest.
 jobs:

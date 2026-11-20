@@ -23,7 +23,7 @@ stateDiagram-v2
 
 1. **`<seg>.partial` (open, being written).** `fdatasync` runs per WAL batch (see the record lifecycle).
 2. **Rotate → remove `.partial` suffix.** When the write crosses the segment boundary, `rotate()` does `sync_all` (data + metadata durable) then `rename("<seg>.partial", "<seg>")`.   
-3. **Finalize on connection break break → retained `.partial`.** A stream break or timeline switch calls
+3. **Finalize on connection break → retained `.partial`.** A stream break or timeline switch calls
    `finalize_partial`: `sync_all` the in-progress file, keep it under `.partial`, and **raise
    `fsyncd_lsn`** to its durable end so the reported frontier reflects everything on disk.
    - It also stamps **`recovery.mark`** — `<segment> <lsn> <crc32c>`: position of the latest

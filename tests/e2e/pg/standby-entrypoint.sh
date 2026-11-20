@@ -10,7 +10,6 @@ if [ ! -s "$PGDATA/PG_VERSION" ]; then
 
   # As postgres: with PGSSL* set, libpq reads the client key and requires it be owned
   # by the current user (it's postgres-owned, 0600) — a root probe would be rejected.
-  # TODO - what is this waiting for?
   until gosu postgres pg_isready -h primary -p 5432 -U repl -d postgres >/dev/null 2>&1; do
     sleep 1
   done

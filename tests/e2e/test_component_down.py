@@ -1,6 +1,6 @@
 """Phase-1 core-fault scenarios — the receiver's headline HA guarantees.
 
-Both share the session stack and restore it (unpause / wait for rejoin) so they
+Both share this file's stack and restore it (unpause / wait for rejoin) so they
 compose with the smoke tests regardless of order.
 """
 

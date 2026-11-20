@@ -46,7 +46,7 @@ for f in /etc/walg/tls/client.crt /etc/walg/tls/client.key \
   [ -r "$f" ] || die "expected mounted secret at $f (mount it from a K8s Secret)"
 done
 
-# 3) Map operator env onto libpq + walrus vars
+# 3) Map the WAL_LISTENER_PRIMARY_* env onto libpq + walrus vars
 export PGHOST="$WAL_LISTENER_PRIMARY_HOST"
 export PGPORT="${WAL_LISTENER_PRIMARY_PORT:-5432}"
 export PGUSER="$WAL_LISTENER_PRIMARY_USER"
