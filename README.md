@@ -11,6 +11,7 @@ WAL is uploaded in the following cases:
 
 - Automatically when disk usage crosses defined threshold, and if the Primary's archive stats show the files are not archived yet.
 - On control API request the files between the requested LSN's are uploaded to a separate tail folder to be used for failover and disaster recovery.
+- When the stream to the primary stays down for `WAL_LISTENER_STAMP_DELAY_SECS`: the tail is uploaded and the acked frontier is recorded in `listener-state.json`, so a restarted listener with an empty disk still reports it.
 
 ## How it works
 
@@ -40,11 +41,18 @@ environment — there are no positional arguments. Run these steps:
   ```sql
   ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 (walg_sync)';  SELECT pg_reload_conf();
   ```
-- **On the primary, allow the receiver's client-cert auth** 
+- **On the primary, allow the receiver's client-cert auth**
 
-  Add to `pg_hba.conf` (the cert's CN must equal the user) and reload:
+  Add to `pg_hba.conf` (the cert's CN must equal the user) and reload. The second line is for
+  the non-replication connection the receiver uses to poll `pg_stat_replication` and
+  `pg_stat_archiver`:
   ```
   hostssl replication repl 0.0.0.0/0 cert
+  hostssl postgres    repl 0.0.0.0/0 cert
+  ```
+  and let the role see the other standby's flush position:
+  ```sql
+  GRANT pg_read_all_stats TO repl;
   ```
 
 - **Configure the primary connection** (libpq vars, read directly by the binary):
@@ -68,29 +76,46 @@ environment — there are no positional arguments. Run these steps:
   export WALG_GS_PREFIX=gs://my-bucket/cluster
   export GOOGLE_APPLICATION_CREDENTIALS=
   ```
-- **(Optional) enable the mTLS control API, retention budget, log level:**
+- **Secure the control API, set the retention budget, log level and admin API.** The control
+  API always listens on `WAL_LISTENER_CONTROL_PORT` (default 8444); without the three
+  `WAL_LISTENER_CONTROL_TLS_*` / `_CLIENT_CA` vars it serves **plain, unauthenticated HTTP**,
+  so set them outside local testing:
   ```sh
   export WAL_LISTENER_CONTROL_PORT=8444
   export WAL_LISTENER_CONTROL_TLS_CERT=/etc/walg/tls/control.crt WAL_LISTENER_CONTROL_TLS_KEY=/etc/walg/tls/control.key
   export WAL_LISTENER_CONTROL_CLIENT_CA=/etc/walg/tls/client-ca.crt
-  export WAL_LISTENER_CONTROL_CLIENT_CN=my-control-plane   # pinned client-cert CN (required if the API is on)
+  export WAL_LISTENER_CONTROL_CLIENT_CN=my-control-plane   # pinned client-cert CN (required with mTLS)
   export WAL_LISTENER_MAX_RETAINED_BYTES=$((10 * 1024 * 1024 * 1024))
   export WAL_LISTENER_TCP_USER_TIMEOUT_SECS=15   # a silent primary ends the stream after this
   export WAL_LISTENER_STAMP_DELAY_SECS=30        # stamp this long after the stream ends
-  export WALG_LOG_LEVEL=info
+  export WALG_LOG_LEVEL=info                     # or debug, or a tracing directive
+  export WAL_LISTENER_ADMIN_API_PORT=8445         # optional; off when unset
   ```
 - **Start the receiver** (it ensure-creates its slot and joins the quorum):
   ```sh
   wal-listener
   ```
 
+## Control API
+
+Port `WAL_LISTENER_CONTROL_PORT` (default 8444):
+
+- `GET /v1/status` — `lastAcceptedLsn` (the highest LSN the receiver vouches for) and the primary it streams from.
+- `POST /v1/upload` `{"fromLsn", "toLsn"}` — upload retained WAL up to `toLsn` to the tail folder; `409` if `toLsn` is past what the receiver holds.
+- `POST /v1/connect` `{"host", "port"}` — stream from a new primary after promotion, without a restart.
+
+## Admin API
+
+Plain HTTP on `WAL_LISTENER_ADMIN_API_PORT`, only when it is set:
+
+- `GET /metrics` — Prometheus metrics: fsynced LSN, archived LSN, time as sole acker, back-pressure, stream heartbeat age.
+- `GET /validate-shutdown` — whether the receiver may be stopped or moved now; refuses while it is the only synchronous acker or holds WAL not yet archived.
+- `GET /healthz` — liveness.
+
 ## Known gaps
 
-- **Configurable debug logging** — the log level is fixed via `WALG_LOG_LEVEL`; there is no
-  DEBUG verbosity / per-target config for tracing the hot path or the control plane in production.
-- **Metrics** — no metrics / observability surface (e.g. Prometheus) for the frontier LSN,
-  replication lag, sole-acker state, retained-segment count, or the upload / back-pressure counters.
 - **Graceful-shutdown guard in sole-acker mode** — the receiver does not defer a soft shutdown
   (SIGTERM) while it is the *sole* synchronous acker, so a k8s pod upgrade / eviction / node move
   drops the primary's only synchronous acker until the receiver rejoins. It should hold off
-  graceful termination (or report not-ready) while in sole-acker mode.
+  graceful termination (or report not-ready) while in sole-acker mode. Until then, check
+  `GET /validate-shutdown` on the admin API before moving it.
