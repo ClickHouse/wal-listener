@@ -19,7 +19,8 @@ pub(crate) struct SyncSegmentWriter {
     /// Highest WAL LSN received (write position). Reset to the restart LSN on a
     /// timeline switch / reconnect.
     received_lsn: u64,
-    /// fsyncs done, rotations included, and their total time.
+    /// fsyncs while streaming (batch syncs and rotations) and their total time.
+    /// Session-end finalizes are left out: no commit waits on them.
     pub(crate) fsyncs: u64,
     pub(crate) fsync_us: u64,
 }
@@ -184,9 +185,7 @@ impl SyncSegmentWriter {
             path,
             bytes_written,
         } = cur;
-        let started = Instant::now();
         file.sync_all()?;
-        self.count_fsync(started);
         let start = name.start_lsn(self.seg_size);
         if bytes_written == 0 {
             drop(file);
