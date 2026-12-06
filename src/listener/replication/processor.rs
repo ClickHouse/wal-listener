@@ -504,6 +504,9 @@ impl WalProcessor {
 
         // Batch mode
         let deadline = Instant::now() + window;
+        // Also bound the read itself: after poll() wakes on part of a TLS record,
+        // rustls blocks until the rest arrives.
+        conn.set_read_timeout(window)?;
         let buffer_result = loop {
             if Instant::now() >= deadline {
                 break WalRecv::Timeout;
@@ -516,6 +519,7 @@ impl WalProcessor {
                 ev => break ev,
             }
         };
+        conn.set_read_timeout(STATUS_UPDATE_INTERVAL)?;
         Ok(buffer_result)
     }
 

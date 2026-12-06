@@ -196,6 +196,13 @@ impl SyncReplicationConn {
         self.socket.wait_readable(timeout)
     }
 
+    /// Override the blocking-read timeout (`SO_RCVTIMEO`).
+    pub(crate) fn set_read_timeout(&self, dur: Duration) -> Result<()> {
+        self.socket
+            .set_read_timeout(Some(dur))
+            .context("set read timeout")
+    }
+
     /// `fill` that loops past read-timeouts (for setup phases without keepalive).
     fn fill_retry_timeout(&mut self) -> Result<()> {
         loop {
