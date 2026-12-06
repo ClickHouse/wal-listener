@@ -254,8 +254,7 @@ async fn set_batching(req: Request<Incoming>, state: &SharedState) -> Response<F
         Err(e) => Err(e.to_string()),
     };
     let r = match parsed {
-        // A zero read timeout is an error on the socket, so it would break the stream,
-        // and a long window holds every commit while this is the sole acker.
+        // A long window holds every commit while this is the sole acker.
         Ok(r)
             if matches!(r.batch_window_ms, None | Some(1..=MAX_BATCH_WINDOW_MS))
                 && matches!(

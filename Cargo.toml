@@ -46,6 +46,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # TCP_USER_TIMEOUT on the replication socket; already built for hyper-util.
 socket2 = { version = "0.6", features = ["all"] }
+libc = "0.2"
 anyhow = "1"
 # CRC-32C (hardware-accelerated) for the durable-frontier watermark: it binds the
 # recorded LSN to the partial's bytes, so a stale mark cannot over-claim. Already in

@@ -406,7 +406,7 @@ impl WalProcessor {
 
                 // Wait for the next event from the transport, pass write and flush
                 // LSN to report to the transport
-                None => conn.recv_wal(write, flush)?,
+                None => conn.recv_wal(write, flush, None)?,
             };
 
             match event {
@@ -504,12 +504,11 @@ impl WalProcessor {
 
         // Batch mode
         let deadline = Instant::now() + window;
-        conn.set_read_timeout(window)?;
         let buffer_result = loop {
             if Instant::now() >= deadline {
                 break WalRecv::Timeout;
             }
-            match conn.recv_wal(write, flush)? {
+            match conn.recv_wal(write, flush, Some(deadline))? {
                 WalRecv::Event(WalEvent::Wal { start_lsn, data }) => {
                     writer.write(start_lsn, &data)?;
                     *frames += 1;
@@ -517,7 +516,6 @@ impl WalProcessor {
                 ev => break ev,
             }
         };
-        conn.set_read_timeout(STATUS_UPDATE_INTERVAL)?;
         Ok(buffer_result)
     }
 

@@ -191,13 +191,9 @@ impl SyncReplicationConn {
         Ok(())
     }
 
-    /// Override the blocking-read timeout (`SO_RCVTIMEO`). The receive loop sets a
-    /// short timeout to bound the batch-accumulation window in 2-acker mode, then
-    /// restores the keepalive cadence.
-    pub(crate) fn set_read_timeout(&self, dur: Duration) -> Result<()> {
-        self.socket
-            .set_read_timeout(Some(dur))
-            .context("set read timeout")
+    /// Wait up to `timeout` for the socket to have something to read.
+    pub(super) fn wait_readable(&self, timeout: Duration) -> std::io::Result<bool> {
+        self.socket.wait_readable(timeout)
     }
 
     /// `fill` that loops past read-timeouts (for setup phases without keepalive).
