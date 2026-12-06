@@ -456,20 +456,12 @@ impl WalProcessor {
                         Some(self.process_batch(conn, writer, write, flush, &mut frames)?);
 
                     // Fsync batch and report receive/flush LSN
-                    let started = Instant::now();
                     writer.sync(&self.shared_state.fsyncd_lsn)?;
-                    let us = started.elapsed().as_micros() as u64;
-                    // Only this loop writes them, so a load and a store suffice: no
-                    // read-modify-write on the hot path.
+                    // Plain stores: this loop is the only writer, and the totals include
+                    // the segment rotations inside write().
                     let st = &self.shared_state;
-                    st.fsyncs_total.store(
-                        st.fsyncs_total.load(Ordering::Relaxed) + 1,
-                        Ordering::Relaxed,
-                    );
-                    st.fsync_us_total.store(
-                        st.fsync_us_total.load(Ordering::Relaxed) + us,
-                        Ordering::Relaxed,
-                    );
+                    st.fsyncs_total.store(writer.fsyncs, Ordering::Relaxed);
+                    st.fsync_us_total.store(writer.fsync_us, Ordering::Relaxed);
                     let (write, flush) = self.status_lsns(writer);
                     conn.report_durable(write, flush)?;
 
