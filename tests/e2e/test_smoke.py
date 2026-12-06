@@ -78,10 +78,14 @@ def test_admin_metrics_expose_receiver_state(primary, admin):
         "wal_listener_sole_acker_ms_total",
         "wal_listener_back_pressure_engaged",
         "wal_listener_heartbeat_age_ms",
+        "wal_listener_fsyncs_total",
+        "wal_listener_fsync_us_total",
     ):
         assert f"# TYPE {name} " in r.text, f"{name} missing from /metrics:\n{r.text}"
 
     assert _sample(r.text, "wal_listener_fsynced_lsn_bytes") > 0
+    assert _sample(r.text, "wal_listener_fsyncs_total") > 0
+    assert _sample(r.text, "wal_listener_fsync_us_total") > 0
     # Streaming, so the heartbeat is well inside the 50s liveness window.
     assert _sample(r.text, "wal_listener_heartbeat_age_ms") < 50_000
 
