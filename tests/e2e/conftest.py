@@ -146,8 +146,18 @@ class Stack:
 
     def start(self, service: str):
         """Start a previously-stopped container back up (same container, so any baked
-        state — e.g. the object store's bucket — survives)."""
+        state — e.g. the object store's bucket — survives). Returns once its healthcheck
+        passes: `docker compose start` does not wait, and callers use the service next."""
         self._dc("start", service)
+        cid = subprocess.run(
+            [*self.compose, "ps", "-q", service], capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        fmt = "{{if .State.Health}}{{.State.Health.Status}}{{else}}healthy{{end}}"
+        deadline = time.monotonic() + 60
+        while subprocess.run(["docker", "inspect", "-f", fmt, cid],
+                             capture_output=True, text=True).stdout.strip() != "healthy":
+            assert time.monotonic() < deadline, f"{service} not healthy 60s after start"
+            time.sleep(0.5)
 
     def crash(self, service: str, proc: str = "wal-listener"):
         """Hard-crash the service's main process by SIGKILL (the service runs under
