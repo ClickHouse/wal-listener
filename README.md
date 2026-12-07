@@ -111,6 +111,24 @@ Plain HTTP on `WAL_LISTENER_ADMIN_API_PORT`, only when it is set:
 - `GET /metrics` — Prometheus metrics: fsynced LSN, archived LSN, time as sole acker, back-pressure, stream heartbeat age.
 - `GET /validate-shutdown` — whether the receiver may be stopped or moved now; refuses while it is the only synchronous acker or holds WAL not yet archived.
 - `GET /healthz` — liveness.
+- `GET`/`POST /batching` — read or set fsync batching; see below.
+
+## Limiting disk IOPS on shared nodes
+
+The receiver batches WAL for 2 ms before each fsync while another standby is acking.
+While it is the only synchronous acker it fsyncs every WAL frame instead, so commits
+wait as little as possible, but a busy primary can then use much of a shared disk's
+IOPS. Forcing batching keeps it batching as the sole acker too; each commit can then
+wait up to about twice the sole-acker window.
+
+Set it on the admin API (`WAL_LISTENER_ADMIN_API_PORT`); fields left out keep their
+value, and both windows must be 1-1000 ms:
+```sh
+curl -d '{"forceSoleAckerBatching":true,"soleAckerBatchWindowMs":10}' \
+  http://listener:8445/batching
+```
+`GET /batching` returns all three values. They live in memory, so a restart goes back
+to the defaults: not forced, 2 ms and 2 ms.
 
 ## Known gaps
 

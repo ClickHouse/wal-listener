@@ -32,13 +32,24 @@ impl SyncReplicationConn {
     /// protocol: before it returns it fires the periodic status update when
     /// [`STATUS_UPDATE_INTERVAL`] has elapsed, and auto-replies to any
     /// `reply_requested` keepalive — both reporting the supplied `(write, flush)`.
-    pub(crate) fn recv_wal(&mut self, write: u64, flush: u64) -> Result<WalRecv> {
+    /// With a `deadline`, returns [`WalRecv::Timeout`] once it passes with nothing to read.
+    pub(crate) fn recv_wal(
+        &mut self,
+        write: u64,
+        flush: u64,
+        deadline: Option<Instant>,
+    ) -> Result<WalRecv> {
         loop {
             if self.last_status.elapsed() >= STATUS_UPDATE_INTERVAL {
                 self.send_status(write, flush)?;
             }
             if let Some(ev) = self.next_wal_event(write, flush)? {
                 return Ok(WalRecv::Event(ev));
+            }
+            if let Some(d) = deadline
+                && !self.wait_readable(d.saturating_duration_since(Instant::now()))?
+            {
+                return Ok(WalRecv::Timeout);
             }
             match self.fill() {
                 Ok(()) => {}

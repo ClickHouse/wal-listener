@@ -7,6 +7,7 @@
 //! path. Lives here (not in wal-rus) because only the sync receiver needs it.
 
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -85,6 +86,36 @@ impl SyncStream {
         self.tcp().set_read_timeout(dur)
     }
 
+    /// Wait up to `timeout` for something to read. Uses `poll` because Linux rounds
+    /// `SO_RCVTIMEO` up to whole scheduler ticks, too coarse for a millisecond window.
+    pub(super) fn wait_readable(&self, timeout: std::time::Duration) -> std::io::Result<bool> {
+        // Plaintext rustls already decrypted isn't visible on the socket.
+        if let SyncStream::Tls(s) = self
+            && !s.conn.wants_read()
+        {
+            return Ok(true);
+        }
+        let mut fd = libc::pollfd {
+            fd: self.tcp().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as libc::c_int;
+        // SAFETY: `fd` is a valid pollfd for the duration of the call.
+        match unsafe { libc::poll(&mut fd, 1, ms) } {
+            -1 => {
+                let e = std::io::Error::last_os_error();
+                // EINTR ends the wait early, as a timeout.
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    Ok(false)
+                } else {
+                    Err(e)
+                }
+            }
+            n => Ok(n > 0),
+        }
+    }
+
     /// Disable Nagle: as a sync standby every commit blocks on our small status
     /// ack, so it must not be buffered. Mirrors PG's own walreceiver.
     pub(super) fn set_nodelay(&self, on: bool) -> std::io::Result<()> {
@@ -113,5 +144,24 @@ impl Write for SyncStream {
             SyncStream::Plain(s) => s.flush(),
             SyncStream::Tls(s) => s.flush(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn wait_readable_reports_whether_data_arrived() {
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client =
+            SyncStream::Plain(std::net::TcpStream::connect(srv.local_addr().unwrap()).unwrap());
+        let (mut peer, _) = srv.accept().unwrap();
+
+        assert!(!client.wait_readable(Duration::from_millis(2)).unwrap());
+
+        peer.write_all(b"x").unwrap();
+        assert!(client.wait_readable(Duration::from_secs(1)).unwrap());
     }
 }

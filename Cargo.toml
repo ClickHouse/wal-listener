@@ -2,7 +2,7 @@
 name = "wal-listener"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.95"
 description = "Durable synchronous PostgreSQL WAL receiver for managed HA (ANY-1 sync-standby acker + S3 tail delivery)"
 repository = "https://github.com/ClickHouse/wal-listener"
 readme = "README.md"
@@ -46,6 +46,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # TCP_USER_TIMEOUT on the replication socket; already built for hyper-util.
 socket2 = { version = "0.6", features = ["all"] }
+libc = "0.2"
 anyhow = "1"
 # CRC-32C (hardware-accelerated) for the durable-frontier watermark: it binds the
 # recorded LSN to the partial's bytes, so a stale mark cannot over-claim. Already in

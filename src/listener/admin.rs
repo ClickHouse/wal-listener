@@ -3,15 +3,16 @@
 //! Served on WAL_LISTENER_ADMIN_API_PORT
 //!
 //! `GET /validate-shutdown` — may this receiver be moved? `GET /metrics` — Prometheus
-//! text for a node-local agent. `GET /healthz` — kubelet's probes. Plain HTTP: neither
-//! a scraper nor kubelet has a client cert.
+//! text for a node-local agent. `GET`/`POST /batching` — read or set fsync batching.
+//! `GET /healthz` — kubelet's probes. Plain HTTP: neither a scraper nor kubelet has a
+//! client cert.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Result;
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -20,7 +21,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 
 use super::replication::STATUS_UPDATE_INTERVAL;
-use super::{SharedState, process_ms};
+use super::{Batching, SharedState, process_ms};
 
 /// How many stable session seconds are required to allow movement.
 const STABLE_SECS: u64 = 15;
@@ -214,6 +215,8 @@ async fn route(req: Request<Incoming>, state: Arc<SharedState>) -> Response<Full
                 }),
             )
         }
+        (&Method::GET, "/batching") => json(StatusCode::OK, batching_json(state.batching())),
+        (&Method::POST, "/batching") => set_batching(req, &state).await,
         // If this answers, the poller, disk manager and APIs are running.
         (&Method::GET, "/healthz") => json(StatusCode::OK, serde_json::json!({})),
         (&Method::GET, "/metrics") => Response::builder()
@@ -223,6 +226,65 @@ async fn route(req: Request<Incoming>, state: Arc<SharedState>) -> Response<Full
             .expect("static response builds"),
         _ => json(StatusCode::NOT_FOUND, serde_json::json!({})),
     }
+}
+
+/// Longest batch window `POST /batching` accepts.
+const MAX_BATCH_WINDOW_MS: u16 = 1000;
+
+/// `POST /batching` body; a missing field keeps its current value.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchingReq {
+    force_sole_acker_batching: Option<bool>,
+    batch_window_ms: Option<u16>,
+    sole_acker_batch_window_ms: Option<u16>,
+}
+
+fn batching_json(b: Batching) -> serde_json::Value {
+    serde_json::json!({
+        "forceSoleAckerBatching": b.force_sole_acker,
+        "batchWindowMs": b.window_ms,
+        "soleAckerBatchWindowMs": b.sole_acker_window_ms,
+    })
+}
+
+async fn set_batching(req: Request<Incoming>, state: &SharedState) -> Response<Full<Bytes>> {
+    let parsed = match req.into_body().collect().await {
+        Ok(b) => serde_json::from_slice::<BatchingReq>(&b.to_bytes()).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    let r = match parsed {
+        // A long window holds every commit while this is the sole acker.
+        Ok(r)
+            if matches!(r.batch_window_ms, None | Some(1..=MAX_BATCH_WINDOW_MS))
+                && matches!(
+                    r.sole_acker_batch_window_ms,
+                    None | Some(1..=MAX_BATCH_WINDOW_MS)
+                ) =>
+        {
+            r
+        }
+        Ok(_) => {
+            return json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": format!("windows must be 1-{MAX_BATCH_WINDOW_MS} ms") }),
+            );
+        }
+        Err(e) => return json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e })),
+    };
+    let now = batching_json(state.update_batching(|b| {
+        if let Some(v) = r.force_sole_acker_batching {
+            b.force_sole_acker = v;
+        }
+        if let Some(v) = r.batch_window_ms {
+            b.window_ms = v;
+        }
+        if let Some(v) = r.sole_acker_batch_window_ms {
+            b.sole_acker_window_ms = v;
+        }
+    }));
+    tracing::info!(target = "admin_api", "batching set to {now}");
+    json(StatusCode::OK, now)
 }
 
 /// Bind and serve the admin API. Disabled unless `WAL_LISTENER_ADMIN_API_PORT` is set,
@@ -549,5 +611,39 @@ mod tests {
         st.stream_last_heartbeat_ms
             .store(NOW - 100, Ordering::Release);
         assert!(!is_streaming(&st, NOW, LIVENESS_MAX_MS));
+    }
+
+    #[tokio::test]
+    async fn batching_updates_only_the_fields_sent() {
+        let st = Arc::new(SharedState::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/batching", listener.local_addr().unwrap());
+        tokio::spawn(serve(listener, st.clone()));
+        let post = |body: &'static str| reqwest::Client::new().post(&url).body(body).send();
+
+        let resp = post(r#"{"forceSoleAckerBatching":true,"soleAckerBatchWindowMs":10}"#)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let got: serde_json::Value = reqwest::get(&url).await.unwrap().json().await.unwrap();
+        assert_eq!(
+            got,
+            serde_json::json!({
+                "forceSoleAckerBatching": true,
+                "batchWindowMs": 2,
+                "soleAckerBatchWindowMs": 10,
+            })
+        );
+
+        assert_eq!(post(r#"{"batchWindowMs":0}"#).await.unwrap().status(), 400);
+        assert_eq!(
+            post(r#"{"soleAckerBatchWindowMs":1001}"#)
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        assert_eq!(st.batching().window_ms, 2);
+        assert_eq!(st.batching().sole_acker_window_ms, 10);
     }
 }

@@ -29,6 +29,36 @@ pub(crate) fn process_ms() -> u64 {
 /// server at startup would only ever return this value.
 pub(crate) const WAL_SEGMENT_SIZE: u64 = 16 * 1024 * 1024;
 
+/// How long to wait for more WAL before one fsync, unless the admin API sets it.
+pub(crate) const DEFAULT_BATCH_WINDOW_MS: u16 = 2;
+
+/// Fsync batching settings, set by `POST /batching` on the admin API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Batching {
+    /// Batch fsyncs even as the sole acker.
+    pub force_sole_acker: bool,
+    /// Batch window while another standby acks.
+    pub window_ms: u16,
+    /// Batch window as the sole acker, used only when forced.
+    pub sole_acker_window_ms: u16,
+}
+
+impl Batching {
+    fn pack(self) -> u64 {
+        u64::from(self.window_ms)
+            | u64::from(self.sole_acker_window_ms) << 16
+            | u64::from(self.force_sole_acker) << 32
+    }
+
+    fn unpack(v: u64) -> Self {
+        Self {
+            force_sole_acker: v >> 32 & 1 == 1,
+            window_ms: v as u16,
+            sole_acker_window_ms: (v >> 16) as u16,
+        }
+    }
+}
+
 /// A new primary to stream from, set by `POST /v1/connect`.
 #[derive(Clone, Debug)]
 pub(crate) struct TargetPrimary {
@@ -80,6 +110,9 @@ pub(crate) struct SharedState {
     pub stream_up_since_ms: AtomicU64,
     /// Timestamp of the last heartbeat from inside the session.
     pub stream_last_heartbeat_ms: AtomicU64,
+    /// Packed `Batching`, so the hot path reads all three settings in one load.
+    /// WRITER: admin API. READER: hot path.
+    batching: AtomicU64,
 }
 
 impl SharedState {
@@ -112,6 +145,27 @@ impl SharedState {
         self.stream_up_since_ms.store(now, Ordering::Release);
         self.stream_last_heartbeat_ms.store(now, Ordering::Release);
     }
+
+    pub(crate) fn batching(&self) -> Batching {
+        Batching::unpack(self.batching.load(Ordering::Relaxed))
+    }
+
+    /// Apply `f` as one atomic update, so concurrent partial updates don't drop each
+    /// other's fields. Returns the new settings.
+    pub(crate) fn update_batching(&self, f: impl Fn(&mut Batching)) -> Batching {
+        let apply = |v| {
+            let mut b = Batching::unpack(v);
+            f(&mut b);
+            b
+        };
+        let prev = self
+            .batching
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(apply(v).pack())
+            })
+            .expect("the update always returns Some");
+        apply(prev)
+    }
 }
 
 impl Default for SharedState {
@@ -138,6 +192,14 @@ impl Default for SharedState {
             sole_acker_ms_total: AtomicU64::new(0),
             sole_acker_acct_ms: AtomicU64::new(0),
             stream_last_heartbeat_ms: AtomicU64::new(0),
+            batching: AtomicU64::new(
+                Batching {
+                    force_sole_acker: false,
+                    window_ms: DEFAULT_BATCH_WINDOW_MS,
+                    sole_acker_window_ms: DEFAULT_BATCH_WINDOW_MS,
+                }
+                .pack(),
+            ),
         }
     }
 }
@@ -241,5 +303,21 @@ mod tests {
         );
         st.set_sole_acker_at(false, 4_500);
         assert_eq!(total(&st), first + 500);
+    }
+
+    #[test]
+    fn batching_settings_round_trip_through_the_packed_atomic() {
+        let st = SharedState::default();
+        let set = st.update_batching(|b| {
+            b.force_sole_acker = true;
+            b.sole_acker_window_ms = u16::MAX;
+        });
+        let want = Batching {
+            force_sole_acker: true,
+            window_ms: DEFAULT_BATCH_WINDOW_MS,
+            sole_acker_window_ms: u16::MAX,
+        };
+        assert_eq!(set, want);
+        assert_eq!(st.batching(), want);
     }
 }
