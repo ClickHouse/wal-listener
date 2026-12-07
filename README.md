@@ -137,3 +137,7 @@ to the defaults: not forced, 2 ms and 2 ms.
   drops the primary's only synchronous acker until the receiver rejoins. It should hold off
   graceful termination (or report not-ready) while in sole-acker mode. Until then, check
   `GET /validate-shutdown` on the admin API before moving it.
+
+## License
+
+wal-listener is licensed under the [Apache License 2.0](LICENSE); see [NOTICE](NOTICE).

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Durable synchronous PostgreSQL WAL receiver for managed HA (ANY-1 sync-standby acker + S3 tail delivery)"
+license = "Apache-2.0"
 repository = "https://github.com/ClickHouse/wal-listener"
 readme = "README.md"
 keywords = ["postgres", "postgresql", "replication", "wal"]
