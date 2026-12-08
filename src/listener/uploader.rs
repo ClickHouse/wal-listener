@@ -290,19 +290,8 @@ impl Uploader {
 
     /// Remove the stamp once acks resume: it no longer bounds them.
     pub(crate) async fn remove_stamp(&self) -> Result<()> {
-        // Checked first: deleting a missing object is an error on GCS.
-        if self
-            .storage
-            .exists(STAMP_KEY)
-            .await
-            .context("check stamp")?
-        {
-            self.storage
-                .delete(STAMP_KEY)
-                .await
-                .context("delete stamp")?;
-        }
-        Ok(())
+        // No HEAD first: without s3:ListBucket, S3 answers HEAD on a missing key with 403.
+        self.storage.delete(STAMP_KEY).await.context("delete stamp")
     }
 
     /// The frontier a predecessor stamped, if the store holds one.
@@ -668,6 +657,23 @@ mod fallback_tests {
         up.remove_stamp().await.unwrap();
         assert!(stamp_in(dir.path()).is_none());
         up.remove_stamp().await.unwrap(); // already gone is fine
+    }
+
+    #[tokio::test]
+    async fn removing_the_stamp_needs_no_head() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(seg(1).format()), vec![0u8; 16]).unwrap();
+        let store: DynStorage = Arc::new(
+            crate::listener::test_support::CreateIfAbsentFs::new(dir.path().join("store"))
+                .forbidding_head(),
+        );
+        let disk = DiskFs::new(dir.path().to_path_buf(), 16);
+        let up = Uploader::new(store, WalrusSettings::default(), disk);
+        up.upload_and_write_stamp(1, 0, 20, || true).await.unwrap();
+
+        up.remove_stamp().await.unwrap();
+        assert!(stamp_in(dir.path()).is_none());
+        up.remove_stamp().await.unwrap();
     }
 
     #[tokio::test]
