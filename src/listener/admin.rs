@@ -175,6 +175,8 @@ fn render_metrics(state: &SharedState, now: u64) -> String {
     // means no cap, so any other value means back-pressure is engaged.
     let ceiling = state.ack_ceiling.load(Ordering::Acquire);
     let back_pressure_engaged = u8::from(ceiling != u64::MAX);
+    let fsyncs_total = state.fsyncs_total.load(Ordering::Relaxed);
+    let fsync_us_total = state.fsync_us_total.load(Ordering::Relaxed);
     // Raw age rather than a liveness flag, so a receiver creeping toward the window
     // is visible. Absent until the first heartbeat: there is no age to report yet.
     let beat = state.stream_last_heartbeat_ms.load(Ordering::Acquire);
@@ -198,6 +200,10 @@ wal_listener_archived_lsn_bytes {archived_lsn_bytes}
 wal_listener_sole_acker_ms_total {sole_acker_ms_total}
 # TYPE wal_listener_back_pressure_engaged gauge
 wal_listener_back_pressure_engaged {back_pressure_engaged}
+# TYPE wal_listener_fsyncs_total counter
+wal_listener_fsyncs_total {fsyncs_total}
+# TYPE wal_listener_fsync_us_total counter
+wal_listener_fsync_us_total {fsync_us_total}
 {heartbeat_block}"
     )
 }
@@ -398,6 +404,8 @@ mod tests {
     fn renders_every_series() {
         let st = healthy();
         st.sole_acker_ms_total.store(2_000, Ordering::Release);
+        st.fsyncs_total.store(3, Ordering::Relaxed);
+        st.fsync_us_total.store(450, Ordering::Relaxed);
         let body = render_metrics(&st, NOW);
 
         assert_eq!(sample(&body, "wal_listener_fsynced_lsn_bytes"), "5000");
@@ -405,7 +413,9 @@ mod tests {
         assert_eq!(sample(&body, "wal_listener_sole_acker_ms_total"), "2000");
         assert_eq!(sample(&body, "wal_listener_back_pressure_engaged"), "0");
         assert_eq!(sample(&body, "wal_listener_heartbeat_age_ms"), "100");
-        assert_eq!(body.matches("# TYPE ").count(), 5, "a series went missing");
+        assert_eq!(sample(&body, "wal_listener_fsyncs_total"), "3");
+        assert_eq!(sample(&body, "wal_listener_fsync_us_total"), "450");
+        assert_eq!(body.matches("# TYPE ").count(), 7, "a series went missing");
         assert!(body.ends_with("wal_listener_heartbeat_age_ms 100\n"));
     }
 
@@ -416,7 +426,7 @@ mod tests {
         st.stream_last_heartbeat_ms.store(0, Ordering::Release);
         let body = render_metrics(&st, NOW);
         assert!(!body.contains("heartbeat_age"));
-        assert_eq!(body.matches("# TYPE ").count(), 4);
+        assert_eq!(body.matches("# TYPE ").count(), 6);
     }
 
     /// `u64::MAX` is a sentinel, not a measurement; 1.8e19 must never reach the wire.

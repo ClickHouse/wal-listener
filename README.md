@@ -108,7 +108,7 @@ Port `WAL_LISTENER_CONTROL_PORT` (default 8444):
 
 Plain HTTP on `WAL_LISTENER_ADMIN_API_PORT`, only when it is set:
 
-- `GET /metrics` — Prometheus metrics: fsynced LSN, archived LSN, time as sole acker, back-pressure, stream heartbeat age.
+- `GET /metrics` — Prometheus metrics: fsynced LSN, archived LSN, time as sole acker, back-pressure, stream heartbeat age, WAL fsync count and total fsync time.
 - `GET /validate-shutdown` — whether the receiver may be stopped or moved now; refuses while it is the only synchronous acker or holds WAL not yet archived.
 - `GET /healthz` — liveness.
 - `GET`/`POST /batching` — read or set fsync batching; see below.

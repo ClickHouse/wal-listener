@@ -457,6 +457,11 @@ impl WalProcessor {
 
                     // Fsync batch and report receive/flush LSN
                     writer.sync(&self.shared_state.fsyncd_lsn)?;
+                    // Plain stores: this loop is the only writer, and the totals include
+                    // the segment rotations inside write().
+                    let st = &self.shared_state;
+                    st.fsyncs_total.store(writer.fsyncs, Ordering::Relaxed);
+                    st.fsync_us_total.store(writer.fsync_us, Ordering::Relaxed);
                     let (write, flush) = self.status_lsns(writer);
                     conn.report_durable(write, flush)?;
 

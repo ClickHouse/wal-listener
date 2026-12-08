@@ -2,6 +2,7 @@
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 
@@ -18,6 +19,10 @@ pub(crate) struct SyncSegmentWriter {
     /// Highest WAL LSN received (write position). Reset to the restart LSN on a
     /// timeline switch / reconnect.
     received_lsn: u64,
+    /// fsyncs while streaming (batch syncs and rotations) and their total time.
+    /// Session-end finalizes are left out: no commit waits on them.
+    pub(crate) fsyncs: u64,
+    pub(crate) fsync_us: u64,
 }
 
 /// In-progress segment, written to `<seg>.partial`; renamed to bare `<seg>`
@@ -44,7 +49,14 @@ impl SyncSegmentWriter {
             archive_dir,
             current: None,
             received_lsn: start_lsn,
+            fsyncs: 0,
+            fsync_us: 0,
         })
+    }
+
+    fn count_fsync(&mut self, started: Instant) {
+        self.fsyncs += 1;
+        self.fsync_us += started.elapsed().as_micros() as u64;
     }
 
     fn segment_for_lsn(&self, lsn: u64) -> SegmentName {
@@ -132,7 +144,9 @@ impl SyncSegmentWriter {
         let CurrentSegment {
             name, file, path, ..
         } = cur;
+        let started = Instant::now();
         file.sync_all()?;
+        self.count_fsync(started);
         drop(file);
         let dst = self.archive_dir.join(name.format());
         std::fs::rename(&path, &dst)
@@ -151,8 +165,10 @@ impl SyncSegmentWriter {
         let Some(cur) = self.current.as_ref() else {
             return Ok(frontier.load(Ordering::Relaxed));
         };
-        cur.file.sync_data()?;
         let durable = cur.name.start_lsn(self.seg_size) + cur.bytes_written;
+        let started = Instant::now();
+        cur.file.sync_data()?;
+        self.count_fsync(started);
         let raised = frontier.fetch_max(durable, Ordering::Release).max(durable);
         Ok(raised)
     }
@@ -238,6 +254,20 @@ mod tests {
             !dir.path().join(format!("{name}.partial")).exists(),
             "partial renamed away"
         );
+    }
+
+    #[test]
+    fn counts_each_real_fsync_including_rotations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = writer(dir.path(), 16);
+        let frontier = AtomicU64::new(0);
+        // A full segment rotates inside write(), leaving nothing open to sync.
+        w.write(0, &[0xAB; 16]).unwrap();
+        w.sync(&frontier).unwrap();
+        assert_eq!(w.fsyncs, 1, "the rotation fsyncs; the empty sync does not");
+        w.write(16, &[0xAB; 4]).unwrap();
+        w.sync(&frontier).unwrap();
+        assert_eq!(w.fsyncs, 2);
     }
 
     #[test]

@@ -113,6 +113,10 @@ pub(crate) struct SharedState {
     /// Packed `Batching`, so the hot path reads all three settings in one load.
     /// WRITER: admin API. READER: hot path.
     batching: AtomicU64,
+    /// WAL fsync count and total time; their rates give the mean fsync time.
+    /// WRITER: replication loop.
+    pub fsyncs_total: AtomicU64,
+    pub fsync_us_total: AtomicU64,
 }
 
 impl SharedState {
@@ -200,6 +204,8 @@ impl Default for SharedState {
                 }
                 .pack(),
             ),
+            fsyncs_total: AtomicU64::new(0),
+            fsync_us_total: AtomicU64::new(0),
         }
     }
 }
