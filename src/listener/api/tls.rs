@@ -16,6 +16,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use rustls::pki_types::pem::{self, PemObject};
 use x509_cert::Certificate as X509Certificate;
 use x509_cert::der::Decode;
 use x509_cert::der::asn1::ObjectIdentifier;
@@ -156,13 +157,12 @@ impl rustls::server::danger::ClientCertVerifier for CnPinningVerifier {
 
 /// PEM loaders for the control mTLS server. This server is generic HTTPS serving
 /// (hyper + tokio-rustls + `WebPkiClientVerifier`), so it owns these trivial
-/// `rustls_pemfile` wrappers directly rather than borrowing wal-rus's PG-client
+/// PEM wrappers directly rather than borrowing wal-rus's PG-client
 /// TLS loaders — no cross-crate coupling for ~30 LOC. (The genuinely non-trivial
 /// TLS reuse — `build_client_config` + the libpq sslmode verifiers — stays in
 /// `walrus` and is used by the sync replication path in `crate::listener::replication::conn`.)
 fn load_cert_chain(path: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
-    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
-    let certs = rustls_pemfile::certs(&mut reader)
+    let certs = rustls::pki_types::CertificateDer::pem_reader_iter(std::fs::File::open(path)?)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| anyhow::anyhow!("parse PEM: {e}"))?;
     if certs.is_empty() {
@@ -172,18 +172,19 @@ fn load_cert_chain(path: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'
 }
 
 fn load_private_key(path: &str) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
-    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
-    rustls_pemfile::private_key(&mut reader)
-        .map_err(|e| anyhow::anyhow!("parse private key PEM: {e}"))?
-        .ok_or_else(|| {
-            anyhow::anyhow!("no private key found in {path} (encrypted keys unsupported)")
-        })
+    rustls::pki_types::PrivateKeyDer::from_pem_reader(std::fs::File::open(path)?).map_err(|e| {
+        match e {
+            pem::Error::NoItemsFound => {
+                anyhow::anyhow!("no private key found in {path} (encrypted keys unsupported)")
+            }
+            e => anyhow::anyhow!("parse private key PEM: {e}"),
+        }
+    })
 }
 
 fn load_pem_roots(path: &str, roots: &mut rustls::RootCertStore) -> Result<()> {
-    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut added = 0usize;
-    for cert in rustls_pemfile::certs(&mut reader) {
+    for cert in rustls::pki_types::CertificateDer::pem_reader_iter(std::fs::File::open(path)?) {
         roots
             .add(cert.map_err(|e| anyhow::anyhow!("parse PEM: {e}"))?)
             .map_err(|e| anyhow::anyhow!("add root cert: {e}"))?;
@@ -349,6 +350,18 @@ mod tests {
             "cp-client",
         )
         .expect("config builds from a valid CA + identity");
+    }
+
+    #[test]
+    fn private_key_rejects_encrypted_pem() {
+        let enc = write_tmp(
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAEC\n-----END ENCRYPTED PRIVATE KEY-----\n",
+        );
+        let err = load_private_key(enc.path().to_str().unwrap()).unwrap_err();
+        assert!(
+            err.to_string().contains("encrypted keys unsupported"),
+            "{err}"
+        );
     }
 
     /// Full mTLS handshake: a client presenting a CA-signed clientAuth cert with
