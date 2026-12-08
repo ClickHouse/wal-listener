@@ -4,9 +4,9 @@ Component for a managed PostgreSQL solution to receive a WAL synchronous
 replication stream, save it to local disk, and upload it to S3 in case of
 primary unavailability.
 
-Wal-listener is a durable synchronous-standby WAL receiver. It streams WAL from a primary, fsyncs and retains completed + partial segments to local disk, and acks its flushed LSN so it counts as an 'ANY 1' synchronous-standby quorum member.
+wal-listener is a durable synchronous-standby WAL receiver. It streams WAL from a primary, fsyncs and retains completed + partial segments to local disk, and acks its flushed LSN so it counts as an 'ANY 1' synchronous-standby quorum member.
 
-Wal-listener is configured with S3 credentials to upload tail WAL from local disk using [`wal-rus`](https://github.com/ClickHouse/wal-rus).
+wal-listener is configured with S3 credentials to upload tail WAL from local disk using [`wal-rus`](https://github.com/ClickHouse/wal-rus).
 WAL is uploaded in the following cases:
 
 - Automatically when disk usage crosses defined threshold, and if the Primary's archive stats show the files are not archived yet.
