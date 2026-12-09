@@ -8,7 +8,9 @@ use async_trait::async_trait;
 use tokio::fs;
 use tokio::io::AsyncWriteExt as _;
 use walrus::storage::fs::FsStorage;
-use walrus::storage::{AsyncReader, ObjectStream, PutIfAbsentOutcome, Result, Storage};
+use walrus::storage::{
+    AsyncReader, ObjectStream, PutIfAbsentOutcome, Result, Storage, StorageError,
+};
 
 pub(crate) struct CreateIfAbsentFs {
     inner: FsStorage,
@@ -18,6 +20,8 @@ pub(crate) struct CreateIfAbsentFs {
     /// that pass's candidate scan but present for the prune after it.
     spawn: Option<(PathBuf, u64)>,
     spawned: std::sync::atomic::AtomicBool,
+    /// Answer HEAD with 403, as S3 does for a missing key without s3:ListBucket.
+    head_forbidden: bool,
 }
 
 impl CreateIfAbsentFs {
@@ -28,7 +32,13 @@ impl CreateIfAbsentFs {
             root,
             spawn: None,
             spawned: std::sync::atomic::AtomicBool::new(false),
+            head_forbidden: false,
         }
+    }
+
+    pub(crate) fn forbidding_head(mut self) -> Self {
+        self.head_forbidden = true;
+        self
     }
 
     /// Drop a `size`-byte file at `retained_dir/name` on the first successful
@@ -96,6 +106,12 @@ impl Storage for CreateIfAbsentFs {
     }
 
     async fn exists(&self, key: &str) -> Result<bool> {
+        if self.head_forbidden {
+            return Err(StorageError::Http {
+                status: 403,
+                body: String::new(),
+            });
+        }
         self.inner.exists(key).await
     }
 
