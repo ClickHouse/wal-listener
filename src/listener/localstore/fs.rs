@@ -29,6 +29,7 @@ struct SharedInventory {
 #[derive(Default)]
 struct Inventory {
     retained: BTreeMap<SegmentName, SegmentFiles>,
+    by_lsn: BTreeSet<(u64, u32)>,
     complete: BTreeSet<SegmentName>,
     archived: HashSet<SegmentName>,
     pruning: HashSet<SegmentName>,
@@ -41,11 +42,12 @@ struct SegmentFiles {
 }
 
 impl Inventory {
-    fn files(&mut self, name: SegmentName) -> &mut SegmentFiles {
+    fn files(&mut self, name: SegmentName, size: u64) -> &mut SegmentFiles {
+        self.by_lsn.insert((name.start_lsn(size), name.timeline));
         self.retained.entry(name).or_default()
     }
 
-    fn forget(&mut self, name: SegmentName, partial: bool) {
+    fn forget(&mut self, name: SegmentName, size: u64, partial: bool) {
         let Some(files) = self.retained.get_mut(&name) else {
             return;
         };
@@ -56,6 +58,7 @@ impl Inventory {
         }
         if files.bare.is_none() && files.partial.is_none() {
             self.retained.remove(&name);
+            self.by_lsn.remove(&(name.start_lsn(size), name.timeline));
         }
     }
 }
@@ -86,7 +89,7 @@ impl DiskFs {
                     {
                         continue;
                     }
-                    let files = inventory.files(name);
+                    let files = inventory.files(name, seg_size);
                     if partial.is_some() {
                         files.partial = Some(entry.path());
                     } else {
@@ -155,7 +158,7 @@ impl DiskFs {
             .write(true)
             .open(&path)
             .with_context(|| format!("open {}", path.display()))?;
-        inventory.files(name).partial = Some(path);
+        inventory.files(name, self.seg_size).partial = Some(path);
         file.set_len(self.seg_size)?;
         Ok(file)
     }
@@ -166,7 +169,7 @@ impl DiskFs {
         let dst = self.segment_path(name);
         fs::rename(&src, &dst)
             .with_context(|| format!("rename {} -> {}", src.display(), dst.display()))?;
-        let files = inventory.files(name);
+        let files = inventory.files(name, self.seg_size);
         files.partial = None;
         files.bare = Some(dst);
         inventory.complete.insert(name);
@@ -176,7 +179,7 @@ impl DiskFs {
     pub(crate) fn remove_partial(&self, name: SegmentName) {
         let mut inventory = self.inventory();
         if remove_file(&self.partial_path(name)).is_ok() {
-            inventory.forget(name, true);
+            inventory.forget(name, self.seg_size, true);
         }
     }
 
@@ -190,8 +193,40 @@ impl DiskFs {
             .map(|s| s.start_lsn(self.seg_size) + self.seg_size)
     }
 
-    pub(crate) fn list_retained(&self) -> Vec<SegmentName> {
-        self.inventory().retained.keys().copied().collect()
+    pub(crate) fn tail_run(
+        &self,
+        from: u64,
+        to: u64,
+        delivered: Option<(SegmentName, u64)>,
+    ) -> Option<(u32, u64, Vec<SegmentName>)> {
+        let inventory = self.inventory();
+        let gate = to - to % self.seg_size;
+        let timeline = inventory
+            .by_lsn
+            .range((gate, 0)..=(gate, u32::MAX))
+            .next_back()
+            .map(|&(_, timeline)| timeline)
+            .or_else(|| delivered.map(|(segment, _)| segment.timeline))?;
+        let resumed = delivered
+            .filter(|(segment, _)| segment.timeline == timeline)
+            .map_or(0, |(_, lsn)| lsn);
+        let anchor = from.max(resumed - resumed % self.seg_size);
+        let start = SegmentName::from_lsn(timeline, anchor, self.seg_size);
+        let end = SegmentName::from_lsn(timeline, gate, self.seg_size);
+        let mut run = Vec::new();
+        if start <= end {
+            let mut expected = None;
+            for (&name, _) in inventory.retained.range(start..=end) {
+                let lsn = name.start_lsn(self.seg_size);
+                // Archive can bridge a pruned prefix. Stop at gaps within the run.
+                if expected.is_some_and(|next| next != lsn) {
+                    break;
+                }
+                run.push(name);
+                expected = lsn.checked_add(self.seg_size);
+            }
+        }
+        Some((timeline, resumed, run))
     }
 
     pub(crate) async fn remove_segments(&self, segments: Vec<SegmentName>) -> Result<usize> {
@@ -220,7 +255,7 @@ impl DiskFs {
                 if let Ok(existed) = removal {
                     removed += usize::from(existed);
                     inventory.complete.remove(&segment);
-                    inventory.forget(segment, false);
+                    inventory.forget(segment, disk.seg_size, false);
                 }
                 if marker_removed {
                     inventory.archived.remove(&segment);
@@ -343,6 +378,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tail_run_seeks_past_old_files_and_stops_at_internal_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [3, 10, 11, 13, 14] {
+            write_complete(dir.path(), n);
+        }
+        let disk = DiskFs::new(dir.path().to_path_buf(), SEG).unwrap();
+        let cases = [
+            (0, 14, vec![seg(3)]),
+            (9, 14, vec![seg(10), seg(11)]),
+            (11, 14, vec![seg(11)]),
+            (13, 14, vec![seg(13), seg(14)]),
+            (14, 13, vec![]),
+        ];
+        for (from, to, expected) in cases {
+            let (_, _, run) = disk.tail_run(from * SEG, to * SEG, None).unwrap();
+            assert_eq!(run, expected, "from segment {from}, to segment {to}");
+        }
+        let delivered = Some((seg(11), 11 * SEG + 4));
+        assert_eq!(
+            disk.tail_run(10 * SEG, 20 * SEG, delivered),
+            Some((1, 11 * SEG + 4, vec![seg(11)]))
+        );
+    }
+
+    #[tokio::test]
+    async fn tail_plan_prefers_latest_timeline_and_can_open_after_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        write_partial(dir.path(), 7);
+        fs::write(dir.path().join("00000002.history"), "").unwrap();
+        let disk = DiskFs::new(dir.path().to_path_buf(), SEG).unwrap();
+        let gate = 7 * SEG + 4;
+        assert_eq!(disk.tail_run(0, gate, None), Some((1, 0, vec![seg(7)])));
+
+        let name = SegmentName {
+            timeline: 2,
+            ..seg(7)
+        };
+        let mut writer = super::super::SyncSegmentWriter::new(2, disk.clone(), 7 * SEG).unwrap();
+        writer.write(7 * SEG, &[2; 4]).unwrap();
+        let (timeline, resumed, run) = disk.tail_run(0, gate, Some((seg(7), gate))).unwrap();
+        assert_eq!((timeline, resumed, run.as_slice()), (2, 0, &[name][..]));
+        assert!(disk.list_complete().is_empty());
+
+        writer.write(gate, &[2; 12]).unwrap();
+        let (mut file, _) = disk.open_reader(run[0], false).await.unwrap();
+        let mut contents = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut file, &mut contents)
+            .await
+            .unwrap();
+        assert_eq!(contents, vec![2; SEG as usize]);
+
+        disk.remove_segments(run).await.unwrap();
+        assert_eq!(disk.tail_run(0, gate, None), Some((1, 0, vec![seg(7)])));
+    }
+
     #[tokio::test]
     async fn open_reader_waits_out_prune_of_its_segment() {
         let dir = tempfile::tempdir().unwrap();
@@ -360,7 +451,7 @@ mod tests {
         {
             let mut inventory = disk.inventory();
             inventory.complete.remove(&seg(3));
-            inventory.forget(seg(3), false);
+            inventory.forget(seg(3), SEG, false);
             inventory.pruning.remove(&seg(3));
         }
         disk.inventory.prune_finished.notify_all();

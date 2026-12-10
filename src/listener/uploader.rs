@@ -71,12 +71,8 @@ impl Uploader {
     /// (0 = none); `upload.mark` records what previous calls already delivered, so a
     /// retry resumes above it and the gate never regresses.
     pub(crate) async fn upload_tail(&self, from_lsn: u64, to_lsn: u64) -> Result<(usize, u64)> {
-        let all = self.disk.list_retained();
         let delivered = upload_mark::read(self.disk.root()).await;
-
-        // Restrict to to_lsn's timeline
-        let Some(gate_timeline) = timeline_from_lsn(&all, to_lsn, self.seg_size)
-            .or_else(|| delivered.map(|(seg, _)| seg.timeline))
+        let Some((gate_timeline, resumed, run)) = self.disk.tail_run(from_lsn, to_lsn, delivered)
         else {
             tracing::warn!(
                 target = "sync_replica_api",
@@ -84,19 +80,6 @@ impl Uploader {
             );
             return Ok((0, 0));
         };
-        let resumed = delivered
-            .filter(|(seg, _)| seg.timeline == gate_timeline)
-            .map_or(0, |(_, lsn)| lsn);
-
-        let on_timeline: Vec<SegmentName> = all
-            .into_iter()
-            .filter(|s| s.timeline == gate_timeline)
-            .collect();
-
-        // The contiguous run to upload, anchored at whichever is higher: what a
-        // previous call already delivered, or the candidate's replay-start hint.
-        let anchor = from_lsn.max(resumed - resumed % self.seg_size);
-        let run = Self::build_durable_sequence(&on_timeline, anchor, to_lsn, self.seg_size);
         let mut uploaded_cnt = 0usize;
         let mut durable_ceiling = resumed;
         for segment in run {
@@ -349,51 +332,6 @@ impl Uploader {
             format!("{base}/{name}.{ext}")
         }
     }
-
-    /// The contiguous run of retained segments to upload for a `(from_lsn, to_lsn]`
-    /// request. First drop everything below `from_lsn`'s segment — the candidate
-    /// already restored `[0, from)` from S3, and stale low cruft from a prior failover
-    /// must not anchor the run. Then, from the lowest remaining segment, take the
-    /// maximal gap-free run and stop at the in-flight segment (the one holding
-    /// `to_lsn`); nothing above it matters.
-    ///
-    /// We do NOT require the run to start exactly at `from`'s segment: when the
-    /// disk manager has pruned `[from, lowest)` (it only prunes ARCHIVED segments), the
-    /// candidate bridges that gap from the S3 archive, so delivering `[lowest, to]` is
-    /// correct — the common standby-behind shape (the lagging `from` sits below
-    /// `last_archived`, which the disk manager pruned).
-    fn build_durable_sequence(
-        segs: &[SegmentName],
-        from_lsn: u64,
-        to_lsn: u64,
-        seg_size: u64,
-    ) -> Vec<SegmentName> {
-        // 1. Calculate first and last segments
-        let index = |s: &SegmentName| s.start_lsn(seg_size) / seg_size;
-        let (from_seg, gate_seg) = (from_lsn / seg_size, to_lsn / seg_size);
-
-        // 2. Sort segments starting with from_seg
-        let mut anchored: Vec<SegmentName> = segs
-            .iter()
-            .filter(|&s| index(s) >= from_seg)
-            .copied()
-            .collect();
-        anchored.sort_by_key(|s| index(s));
-
-        // 3. Walk the maximal contiguous run, stopping before the first hole and at the gate.
-        let mut run: Vec<SegmentName> = Vec::new();
-        for s in anchored {
-            let i = index(&s);
-            if run.last().is_some_and(|prev| i != index(prev) + 1) {
-                break; // hole: every segment above is an orphan the candidate can't reach
-            }
-            run.push(s);
-            if i == gate_seg {
-                break; // the in-flight (gate) segment tops the run
-            }
-        }
-        run
-    }
 }
 
 /// Build the archive-object body for a file
@@ -415,171 +353,6 @@ fn archive_object_body(
         None
     };
     (body, size_hint)
-}
-
-/// The timeline of the retained segment whose LSN range contains `lsn` (the
-/// in-flight gate segment). `None` when no retained segment covers it. (An LSN
-/// carries no timeline of its own, so it's resolved via the covering segment.)
-/// Resolve the timeline of the segment covering `lsn`, preferring the latest timeline.
-fn timeline_from_lsn(segs: &[SegmentName], lsn: u64, seg_size: u64) -> Option<u32> {
-    segs.iter()
-        .filter(|s| {
-            let start = s.start_lsn(seg_size);
-            lsn >= start && lsn < start + seg_size
-        })
-        .map(|s| s.timeline)
-        .max()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    const SEG: u64 = 16 * 1024 * 1024; // 16 MiB
-
-    /// Build a SegmentName for timeline 1, global segment `g` (16 MiB segs).
-    fn seg(g: u64) -> SegmentName {
-        SegmentName::from_lsn(1, g * SEG, SEG)
-    }
-
-    fn lsn_in(g: u64, off: u64) -> u64 {
-        g * SEG + off
-    }
-
-    #[test]
-    fn seg_start_lsn_roundtrips() {
-        assert_eq!(seg(5).start_lsn(SEG), 5 * SEG);
-        assert_eq!(seg(5).timeline, 1);
-    }
-
-    #[test]
-    fn build_durable_sequence_stops_before_a_hole_below_the_gate() {
-        // 3,4 then a hole (no 5), gate is inside 6 → run stops at 4; 6 unreachable.
-        // from = 0 (unanchored), so the whole retained run is considered.
-        let segs = [seg(3), seg(4), seg(6)];
-        let run = Uploader::build_durable_sequence(&segs, 0, lsn_in(6, 0), SEG);
-        let starts: Vec<u64> = run.iter().map(|s| s.start_lsn(SEG) / SEG).collect();
-        assert_eq!(starts, vec![3, 4]);
-    }
-
-    #[test]
-    fn build_durable_sequence_takes_whole_run_when_gate_beyond_retained() {
-        // gate beyond all retained segments → no in-flight; take the whole run.
-        let segs = [seg(3), seg(4)];
-        let run = Uploader::build_durable_sequence(&segs, 0, lsn_in(9, 0), SEG);
-        let starts: Vec<u64> = run.iter().map(|s| s.start_lsn(SEG) / SEG).collect();
-        assert_eq!(starts, vec![3, 4]);
-    }
-
-    #[test]
-    fn build_durable_sequence_anchors_at_from_dropping_stale_low_cruft() {
-        // The total-loss shape: a stale low segment (3) left from a prior
-        // failover, a pruned hole, then the real tail (10,11,12). from is in 10.
-        // An unanchored run from the lowest (3) would stop at the hole → gate 4.
-        // build_durable_sequence anchors at `from`, dropping 3, and delivers 10..=12.
-        let segs = [seg(3), seg(10), seg(11), seg(12)];
-        let run = Uploader::build_durable_sequence(&segs, lsn_in(10, 0), lsn_in(12, 4096), SEG);
-        let starts: Vec<u64> = run.iter().map(|s| s.start_lsn(SEG) / SEG).collect();
-        assert_eq!(starts, vec![10, 11, 12]);
-    }
-
-    #[test]
-    fn build_durable_sequence_delivers_above_from_when_from_was_pruned() {
-        // standby-behind shape: the candidate's `from` (in 10) was archived and
-        // pruned, so the lowest retained is 11. The candidate bridges [from, 11)
-        // from the S3 archive, so we deliver the retained contiguous tail 11..=12
-        // (the old gap-at-from guard wrongly returned empty here → RPO loss).
-        let segs = [seg(11), seg(12)];
-        let run = Uploader::build_durable_sequence(&segs, lsn_in(10, 0), lsn_in(12, 0), SEG);
-        let starts: Vec<u64> = run.iter().map(|s| s.start_lsn(SEG) / SEG).collect();
-        assert_eq!(starts, vec![11, 12]);
-    }
-
-    #[test]
-    fn build_durable_sequence_from_zero_is_unanchored() {
-        // from = 0 (absent fromLsn) → no anchor: take the contiguous run from the
-        // lowest segment, stopping at the in-flight (gate) segment.
-        let segs = [seg(3), seg(4), seg(5)];
-        let run = Uploader::build_durable_sequence(&segs, 0, lsn_in(5, 4096), SEG);
-        let starts: Vec<u64> = run.iter().map(|s| s.start_lsn(SEG) / SEG).collect();
-        assert_eq!(starts, vec![3, 4, 5]);
-    }
-
-    #[test]
-    fn build_durable_sequence_stops_at_a_hole_within_the_needed_range() {
-        // Anchored at from (in 10), but a hole at 11 → honest stop at 10; the
-        // gate stays below `to` (RPO>0 reported truthfully, not over-claimed).
-        let segs = [seg(10), seg(12)];
-        let run = Uploader::build_durable_sequence(&segs, lsn_in(10, 0), lsn_in(12, 4096), SEG);
-        let starts: Vec<u64> = run.iter().map(|s| s.start_lsn(SEG) / SEG).collect();
-        assert_eq!(starts, vec![10]);
-    }
-
-    #[test]
-    fn timeline_from_lsn_finds_the_gate_segment() {
-        let segs = [seg(3), seg(4), seg(5)];
-        assert_eq!(timeline_from_lsn(&segs, lsn_in(4, 10), SEG), Some(1));
-        // beyond all retained → None
-        assert_eq!(timeline_from_lsn(&segs, lsn_in(99, 0), SEG), None);
-    }
-
-    /// Build a SegmentName on an explicit timeline, so overlapping windows can be modelled.
-    fn seg_tl(tl: u32, g: u64) -> SegmentName {
-        SegmentName::from_lsn(tl, g * SEG, SEG)
-    }
-
-    /// A timeline switch leaves the retired timeline's segment describing the
-    /// SAME LSN window as the live timeline's segment. Resolution must pick the live
-    /// (highest) timeline regardless of iteration order, or `upload_tail` ships WAL from a
-    /// diverged history as the recovery tail.
-    #[test]
-    fn timeline_from_lsn_prefers_the_live_timeline_on_overlapping_windows() {
-        let gate = lsn_in(7, 128);
-
-        // retired timeline first in iteration order
-        let segs = [seg_tl(3, 7), seg_tl(4, 7)];
-        assert_eq!(timeline_from_lsn(&segs, gate, SEG), Some(4));
-
-        // and with the order reversed — the result must not depend on readdir order
-        let segs = [seg_tl(4, 7), seg_tl(3, 7)];
-        assert_eq!(timeline_from_lsn(&segs, gate, SEG), Some(4));
-
-        // three-deep history resolves to the newest
-        let segs = [seg_tl(2, 7), seg_tl(5, 7), seg_tl(3, 7)];
-        assert_eq!(timeline_from_lsn(&segs, gate, SEG), Some(5));
-    }
-
-    #[test]
-    fn list_retained_collects_bare_and_partial_skips_others() {
-        let dir = tempfile::tempdir().unwrap();
-        let bare = SegmentName::parse("000000010000000000000003")
-            .unwrap()
-            .format();
-        let partial = SegmentName::parse("000000010000000000000004")
-            .unwrap()
-            .format();
-        std::fs::write(dir.path().join(&bare), b"x").unwrap();
-        std::fs::write(dir.path().join(format!("{partial}.partial")), b"x").unwrap();
-        std::fs::write(dir.path().join("00000001.history"), b"x").unwrap();
-        std::fs::write(dir.path().join("garbage.txt"), b"x").unwrap();
-        // The recovery watermark is sidecar metadata, never an uploadable segment
-        std::fs::write(dir.path().join("recovery.mark"), b"x").unwrap();
-
-        let got = DiskFs::new(dir.path().to_path_buf(), SEG)
-            .unwrap()
-            .list_retained();
-        let names: Vec<String> = got.iter().map(|s| s.format()).collect();
-        assert_eq!(names, vec![bare, partial]);
-    }
-
-    #[test]
-    fn list_retained_missing_dir_is_empty() {
-        let got = DiskFs::new(PathBuf::from("/no/such/dir/walrus-test"), SEG)
-            .unwrap()
-            .list_retained();
-        assert!(got.is_empty());
-    }
 }
 
 #[cfg(test)]
