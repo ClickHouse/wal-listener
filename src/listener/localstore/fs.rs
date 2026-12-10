@@ -1,39 +1,127 @@
-//! Async local-file IO for the receiver's partials directory
+//! Local WAL files and their in-memory inventory.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
-use tokio::fs;
-
-use walrus::pg::wal::segment::{SegmentName, is_wal_filename};
+use walrus::pg::wal::segment::SegmentName;
 
 use super::recovery_mark;
 
-/// Suffix of the empty marker file the fallback lane drops next to a segment it has
-/// made durable in the shared archive (`<seg>.done`).
 const ARCHIVED_MARKER_SUFFIX: &str = ".done";
 
-/// Handle to the receiver's local partials directory. All local-filesystem access
-/// expected to use the `localstore` module
 #[derive(Clone)]
 pub(crate) struct DiskFs {
     root: PathBuf,
     seg_size: u64,
+    inventory: Arc<SharedInventory>,
 }
 
-/// A retained WAL file paired with its parsed name — a completed bare `<seg>` or
-/// the in-flight `<seg>.partial`. `path` is the concrete file to read.
-#[derive(Clone, Debug)]
-pub(crate) struct RetainedSeg {
-    pub path: PathBuf,
-    pub name: SegmentName,
+struct SharedInventory {
+    state: Mutex<Inventory>,
+    prune_finished: Condvar,
+}
+
+#[derive(Default)]
+struct Inventory {
+    retained: BTreeMap<SegmentName, SegmentFiles>,
+    complete: BTreeSet<SegmentName>,
+    archived: HashSet<SegmentName>,
+    pruning: HashSet<SegmentName>,
+}
+
+#[derive(Default)]
+struct SegmentFiles {
+    bare: Option<PathBuf>,
+    partial: Option<PathBuf>,
+}
+
+impl Inventory {
+    fn files(&mut self, name: SegmentName) -> &mut SegmentFiles {
+        self.retained.entry(name).or_default()
+    }
+
+    fn forget(&mut self, name: SegmentName, partial: bool) {
+        let Some(files) = self.retained.get_mut(&name) else {
+            return;
+        };
+        if partial {
+            files.partial = None;
+        } else {
+            files.bare = None;
+        }
+        if files.bare.is_none() && files.partial.is_none() {
+            self.retained.remove(&name);
+        }
+    }
 }
 
 impl DiskFs {
-    pub(crate) fn new(root: PathBuf, seg_size: u64) -> Self {
-        Self { root, seg_size }
+    pub(crate) fn new(root: PathBuf, seg_size: u64) -> Result<Self> {
+        let mut inventory = Inventory::default();
+        match fs::read_dir(&root) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    let filename = entry.file_name();
+                    let Some(filename) = filename.to_str() else {
+                        continue;
+                    };
+                    if let Some(name) = filename.strip_suffix(ARCHIVED_MARKER_SUFFIX) {
+                        if let Ok(name) = SegmentName::parse(name) {
+                            inventory.archived.insert(name);
+                        }
+                        continue;
+                    }
+                    let partial = filename.strip_suffix(".partial");
+                    let Ok(name) = SegmentName::parse(partial.unwrap_or(filename)) else {
+                        continue;
+                    };
+                    if u64::from(name.seg_no) >= (1u64 << 32) / seg_size
+                        || !entry.file_type()?.is_file()
+                    {
+                        continue;
+                    }
+                    let files = inventory.files(name);
+                    if partial.is_some() {
+                        files.partial = Some(entry.path());
+                    } else {
+                        files.bare = Some(entry.path());
+                        if entry.metadata()?.len() == seg_size {
+                            inventory.complete.insert(name);
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("scan {}", root.display())),
+        }
+        Ok(Self {
+            root,
+            seg_size,
+            inventory: Arc::new(SharedInventory {
+                state: Mutex::new(inventory),
+                prune_finished: Condvar::new(),
+            }),
+        })
+    }
+
+    fn inventory(&self) -> MutexGuard<'_, Inventory> {
+        self.inventory.state.lock().expect("WAL inventory mutex")
+    }
+
+    // Reconnects can republish a segment during pruning.
+    fn wait_for_prune(&self, name: SegmentName) -> MutexGuard<'_, Inventory> {
+        self.inventory
+            .prune_finished
+            .wait_while(self.inventory(), |inventory| {
+                inventory.pruning.contains(&name)
+            })
+            .expect("WAL inventory mutex")
     }
 
     pub(crate) fn seg_size(&self) -> u64 {
@@ -44,162 +132,202 @@ impl DiskFs {
         &self.root
     }
 
-    /// Absolute path of a completed (bare) segment.
-    pub(crate) fn segment_path(&self, name: &SegmentName) -> PathBuf {
+    fn segment_path(&self, name: SegmentName) -> PathBuf {
         self.root.join(name.format())
     }
 
-    /// Absolute path of a segment's self-archived marker (`<seg>.done`).
-    fn marker_path(&self, name: &SegmentName) -> PathBuf {
+    fn partial_path(&self, name: SegmentName) -> PathBuf {
+        self.root.join(format!("{}.partial", name.format()))
+    }
+
+    fn marker_path(&self, name: SegmentName) -> PathBuf {
         self.root
             .join(format!("{}{ARCHIVED_MARKER_SUFFIX}", name.format()))
     }
 
-    /// All retained WAL files: completed AND in-flight `<seg>.partial` files
-    pub(crate) async fn list_retained(&self) -> Result<Vec<RetainedSeg>> {
-        let mut rd = match fs::read_dir(&self.root).await {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => {
-                return Err(e).with_context(|| format!("read_dir {}", self.root.display()));
-            }
-        };
-        let mut out = Vec::new();
-        while let Some(entry) = rd.next_entry().await? {
-            if !entry.file_type().await?.is_file() {
-                continue;
-            }
-            let fname = entry.file_name();
-            let Some(fname) = fname.to_str() else {
-                continue;
-            };
-            let seg = fname.strip_suffix(".partial").unwrap_or(fname);
-            // bare or stripped-of-.partial must be a 24-hex WAL name
-            if !is_wal_filename(seg) {
-                continue;
-            }
-            let Ok(name) = SegmentName::parse(seg) else {
-                continue;
-            };
-            out.push(RetainedSeg {
-                path: entry.path(),
-                name,
-            });
-        }
-        out.sort_by_key(|s| (s.name.timeline, s.name.start_lsn(self.seg_size)));
-        Ok(out)
-    }
-
-    /// Recover the listener position from disk.
-    pub(crate) async fn recover_position(&self) -> Result<Option<u64>> {
-        if let Some(lsn) = recovery_mark::read(&self.root, self.seg_size).await {
-            return Ok(Some(lsn));
-        }
-        Ok(self
-            .list_complete()
-            .await?
-            .last()
-            .map(|s| s.start_lsn(self.seg_size) + self.seg_size))
-    }
-
-    /// Complete retained segment files, sorted ascending.
-    pub(crate) async fn list_complete(&self) -> Result<Vec<SegmentName>> {
-        let mut rd = match fs::read_dir(&self.root).await {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e).context("scan retained dir"),
-        };
-        let mut segs = Vec::new();
-        while let Some(entry) = rd.next_entry().await? {
-            let Some(seg) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| SegmentName::parse(n).ok())
-            else {
-                continue; // `.partial`, `.history`, etc. are rejected by parse
-            };
-            let meta = entry.metadata().await?;
-            if meta.is_file() && meta.len() == self.seg_size {
-                segs.push(seg);
-            }
-        }
-        segs.sort();
-        Ok(segs)
-    }
-
-    /// Remove the named (completed) segment files and their `<seg>.done` markers;
-    /// returns how many segment files removed.
-    pub(crate) async fn remove_segments(&self, segs: &[SegmentName]) -> usize {
-        let mut removed = 0;
-        for s in segs {
-            match fs::remove_file(self.segment_path(s)).await {
-                Ok(()) => removed += 1,
-                Err(e) => tracing::warn!(target = "sync_replica", "prune {}: {e}", s.format()),
-            }
-            // A marker only makes sense while its segment is retained: drop it with
-            // the segment so markers can't outlive (or accumulate past) their files.
-            let _ = fs::remove_file(self.marker_path(s)).await;
-        }
-        removed
-    }
-
-    /// Mark a segment self-archived by creating its empty `<seg>.done` marker.
-    pub(crate) async fn mark_archived(&self, name: &SegmentName) -> Result<()> {
-        let path = self.marker_path(name);
-        match fs::OpenOptions::new()
+    pub(crate) fn create_partial(&self, name: SegmentName) -> Result<File> {
+        let mut inventory = self.inventory();
+        let path = self.partial_path(name);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
             .write(true)
-            .create_new(true)
             .open(&path)
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("write marker {}", path.display())),
+            .with_context(|| format!("open {}", path.display()))?;
+        inventory.files(name).partial = Some(path);
+        file.set_len(self.seg_size)?;
+        Ok(file)
+    }
+
+    pub(crate) fn complete_partial(&self, name: SegmentName) -> Result<()> {
+        let mut inventory = self.wait_for_prune(name);
+        let src = self.partial_path(name);
+        let dst = self.segment_path(name);
+        fs::rename(&src, &dst)
+            .with_context(|| format!("rename {} -> {}", src.display(), dst.display()))?;
+        let files = inventory.files(name);
+        files.partial = None;
+        files.bare = Some(dst);
+        inventory.complete.insert(name);
+        Ok(())
+    }
+
+    pub(crate) fn remove_partial(&self, name: SegmentName) {
+        let mut inventory = self.inventory();
+        if remove_file(&self.partial_path(name)).is_ok() {
+            inventory.forget(name, true);
         }
     }
 
-    /// The set of segments that carry a self-archived marker (`<seg>.done`).
-    pub(crate) async fn list_archived(&self) -> Result<HashSet<SegmentName>> {
-        let mut rd = match fs::read_dir(&self.root).await {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
-            Err(e) => return Err(e).context("scan archived markers"),
-        };
-        let mut out = HashSet::new();
-        while let Some(entry) = rd.next_entry().await? {
-            let fname = entry.file_name();
-            let Some(seg) = fname
-                .to_str()
-                .and_then(|n| n.strip_suffix(ARCHIVED_MARKER_SUFFIX))
-                .and_then(|n| SegmentName::parse(n).ok())
-            else {
-                continue;
-            };
-            out.insert(seg);
+    pub(crate) async fn recover_position(&self) -> Option<u64> {
+        if let Some(lsn) = recovery_mark::read(&self.root, self.seg_size).await {
+            return Some(lsn);
         }
-        Ok(out)
+        self.inventory()
+            .complete
+            .last()
+            .map(|s| s.start_lsn(self.seg_size) + self.seg_size)
     }
 
-    /// Open a retained file for streaming upload.
-    pub(crate) async fn open_reader(&self, path: &Path) -> Result<(fs::File, u64)> {
-        let meta = fs::metadata(path)
+    pub(crate) fn list_retained(&self) -> Vec<SegmentName> {
+        self.inventory().retained.keys().copied().collect()
+    }
+
+    pub(crate) async fn remove_segments(&self, segments: Vec<SegmentName>) -> Result<usize> {
+        let disk = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut removed = 0;
+            for segment in segments {
+                let path = {
+                    let mut inventory = disk.inventory();
+                    let Some(path) = inventory
+                        .retained
+                        .get(&segment)
+                        .and_then(|files| files.bare.clone())
+                    else {
+                        continue;
+                    };
+                    if !inventory.pruning.insert(segment) {
+                        continue;
+                    }
+                    path
+                };
+                let removal = remove_file(&path);
+                let marker_removed =
+                    removal.is_ok() && remove_file(&disk.marker_path(segment)).is_ok();
+                let mut inventory = disk.inventory();
+                if let Ok(existed) = removal {
+                    removed += usize::from(existed);
+                    inventory.complete.remove(&segment);
+                    inventory.forget(segment, false);
+                }
+                if marker_removed {
+                    inventory.archived.remove(&segment);
+                }
+                inventory.pruning.remove(&segment);
+                drop(inventory);
+                disk.inventory.prune_finished.notify_all();
+                if let Err(e) = removal {
+                    tracing::warn!(target = "sync_replica", "prune {}: {e}", path.display());
+                }
+            }
+            removed
+        })
+        .await
+        .context("join segment removal")
+    }
+
+    pub(crate) async fn mark_archived(&self, name: &SegmentName) -> Result<()> {
+        let disk = self.clone();
+        let name = *name;
+        tokio::task::spawn_blocking(move || {
+            let mut inventory = disk.inventory();
+            let path = disk.marker_path(name);
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("write marker {}", path.display()));
+                }
+            }
+            inventory.archived.insert(name);
+            Ok(())
+        })
+        .await
+        .context("join archive marker write")?
+    }
+
+    pub(crate) async fn open_reader(
+        &self,
+        segment: SegmentName,
+        complete_only: bool,
+    ) -> Result<(tokio::fs::File, u64)> {
+        let disk = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // Keep rotation from renaming, or prune from unlinking, selected path before open
+            let inventory = disk.wait_for_prune(segment);
+            let complete = inventory.complete.contains(&segment);
+            let files = inventory.retained.get(&segment);
+            let path = files.and_then(|files| {
+                if complete {
+                    files.bare.as_ref()
+                } else if complete_only {
+                    None
+                } else {
+                    files.partial.as_ref().or(files.bare.as_ref())
+                }
+            });
+            let path = path
+                .with_context(|| format!("segment {} is no longer retained", segment.format()))?;
+            let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+            drop(inventory);
+            let size = file.metadata()?.len();
+            anyhow::ensure!(
+                !complete_only || size == disk.seg_size,
+                "segment {} changed size",
+                segment.format()
+            );
+            Ok((tokio::fs::File::from_std(file), size))
+        })
+        .await
+        .context("join segment open")?
+    }
+
+    pub(crate) async fn segment_age(&self, name: &SegmentName) -> Result<Duration> {
+        let path = self
+            .inventory()
+            .retained
+            .get(name)
+            .and_then(|files| files.bare.clone())
+            .with_context(|| format!("segment {} is no longer retained", name.format()))?;
+        let meta = tokio::fs::metadata(&path)
             .await
             .with_context(|| format!("stat {}", path.display()))?;
-        let file = fs::File::open(path)
-            .await
-            .with_context(|| format!("open {}", path.display()))?;
-        Ok((file, meta.len()))
-    }
-
-    /// Wall-clock age of a completed segment on disk (`now - mtime`).
-    pub(crate) async fn segment_age(&self, name: &SegmentName) -> Result<Duration> {
-        let meta = fs::metadata(self.segment_path(name))
-            .await
-            .with_context(|| format!("stat {}", name.format()))?;
         let mtime = meta.modified().context("segment mtime")?;
         Ok(SystemTime::now()
             .duration_since(mtime)
             .unwrap_or(Duration::ZERO))
+    }
+
+    pub(crate) fn list_complete(&self) -> Vec<SegmentName> {
+        self.inventory().complete.iter().copied().collect()
+    }
+
+    pub(crate) fn list_archived(&self) -> HashSet<SegmentName> {
+        self.inventory().archived.clone()
+    }
+}
+
+fn remove_file(path: &Path) -> std::io::Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -216,29 +344,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn open_reader_waits_out_prune_of_its_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        write_complete(dir.path(), 3);
+        let disk = DiskFs::new(dir.path().to_path_buf(), SEG).unwrap();
+        disk.inventory().pruning.insert(seg(3));
+        let reader = tokio::spawn({
+            let disk = disk.clone();
+            async move { disk.open_reader(seg(3), true).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!reader.is_finished());
+
+        fs::remove_file(dir.path().join(seg(3).format())).unwrap();
+        {
+            let mut inventory = disk.inventory();
+            inventory.complete.remove(&seg(3));
+            inventory.forget(seg(3), false);
+            inventory.pruning.remove(&seg(3));
+        }
+        disk.inventory.prune_finished.notify_all();
+        let err = reader.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("no longer retained"), "{err:#}");
+    }
+
+    #[tokio::test]
     async fn archived_markers_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = DiskFs::new(dir.path().to_path_buf(), 16);
+        let disk = DiskFs::new(dir.path().to_path_buf(), 16).unwrap();
 
         // Absent dir / no markers ⇒ empty.
-        assert!(disk.list_archived().await.unwrap().is_empty());
+        assert!(disk.list_archived().is_empty());
 
         disk.mark_archived(&seg(3)).await.unwrap();
         disk.mark_archived(&seg(5)).await.unwrap();
         disk.mark_archived(&seg(3)).await.unwrap(); // idempotent (create-if-absent)
 
-        let markers = disk.list_archived().await.unwrap();
+        let markers = disk.list_archived();
         assert_eq!(markers.len(), 2);
         assert!(markers.contains(&seg(3)) && markers.contains(&seg(5)));
 
         // A bare segment file is not a marker; only `<seg>.done` counts.
         std::fs::write(dir.path().join(seg(9).format()), vec![0u8; 16]).unwrap();
-        assert_eq!(disk.list_archived().await.unwrap().len(), 2);
+        assert_eq!(disk.list_archived().len(), 2);
 
+        write_complete(dir.path(), 3);
+        let disk = DiskFs::new(dir.path().to_path_buf(), 16).unwrap();
+        assert_eq!(disk.list_archived(), markers);
         // remove_segments drops the marker alongside the segment; a segment with no
         // marker (7) is a no-op, not an error.
-        disk.remove_segments(&[seg(3), seg(7)]).await;
-        let markers = disk.list_archived().await.unwrap();
+        disk.remove_segments(vec![seg(3), seg(7)]).await.unwrap();
+        let markers = disk.list_archived();
         assert_eq!(markers.len(), 1);
         assert!(markers.contains(&seg(5)));
     }
@@ -278,12 +434,12 @@ mod tests {
     #[tokio::test]
     async fn recover_position_is_none_on_a_cold_start() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = DiskFs::new(dir.path().to_path_buf(), SEG);
-        assert_eq!(disk.recover_position().await.unwrap(), None);
+        let disk = DiskFs::new(dir.path().to_path_buf(), SEG).unwrap();
+        assert_eq!(disk.recover_position().await, None);
 
-        let absent = DiskFs::new(dir.path().join("nope"), SEG);
+        let absent = DiskFs::new(dir.path().join("nope"), SEG).unwrap();
         assert_eq!(
-            absent.recover_position().await.unwrap(),
+            absent.recover_position().await,
             None,
             "a missing directory is a first-ever boot, not an error"
         );
@@ -292,13 +448,13 @@ mod tests {
     #[tokio::test]
     async fn recover_position_is_the_end_of_the_highest_complete_segment() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = DiskFs::new(dir.path().to_path_buf(), SEG);
         write_complete(dir.path(), 0);
         write_complete(dir.path(), 1);
         write_complete(dir.path(), 2);
 
+        let disk = DiskFs::new(dir.path().to_path_buf(), SEG).unwrap();
         assert_eq!(
-            disk.recover_position().await.unwrap(),
+            disk.recover_position().await,
             Some(3 * SEG),
             "durable through the end of seg 2, and the stream resumes there"
         );
@@ -307,12 +463,12 @@ mod tests {
     #[tokio::test]
     async fn recover_position_never_credits_an_unmarked_partial() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = DiskFs::new(dir.path().to_path_buf(), SEG);
         write_complete(dir.path(), 0);
         write_partial(dir.path(), 1);
 
+        let disk = DiskFs::new(dir.path().to_path_buf(), SEG).unwrap();
         assert_eq!(
-            disk.recover_position().await.unwrap(),
+            disk.recover_position().await,
             Some(SEG),
             "a full-size zero-padded partial proves nothing without a mark"
         );
@@ -321,13 +477,13 @@ mod tests {
     #[tokio::test]
     async fn recover_position_credits_a_partial_up_to_its_watermark() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = DiskFs::new(dir.path().to_path_buf(), SEG);
         write_complete(dir.path(), 0);
         write_partial_with(dir.path(), 1, &[0xCD; 7]);
         write_mark(dir.path(), 1, SEG + 7, &[0xCD; 7]);
 
+        let disk = DiskFs::new(dir.path().to_path_buf(), SEG).unwrap();
         assert_eq!(
-            disk.recover_position().await.unwrap(),
+            disk.recover_position().await,
             Some(SEG + 7),
             "the fsync'd prefix survives the restart"
         );
@@ -336,13 +492,13 @@ mod tests {
     #[tokio::test]
     async fn recover_position_rejects_a_watermark_the_bytes_no_longer_back() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = DiskFs::new(dir.path().to_path_buf(), SEG);
         write_complete(dir.path(), 0);
         write_mark(dir.path(), 1, SEG + 7, &[0xCD; 7]);
         write_partial_with(dir.path(), 1, &[0xCD; 3]);
 
+        let disk = DiskFs::new(dir.path().to_path_buf(), SEG).unwrap();
         assert_eq!(
-            disk.recover_position().await.unwrap(),
+            disk.recover_position().await,
             Some(SEG),
             "a refill that has not caught up must fall back to the complete segments"
         );
@@ -351,11 +507,11 @@ mod tests {
     #[tokio::test]
     async fn recover_position_ignores_a_lone_unmarked_partial() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = DiskFs::new(dir.path().to_path_buf(), SEG);
         write_partial(dir.path(), 4);
 
+        let disk = DiskFs::new(dir.path().to_path_buf(), SEG).unwrap();
         assert_eq!(
-            disk.recover_position().await.unwrap(),
+            disk.recover_position().await,
             None,
             "nothing complete and no mark ⇒ cold start; the partial is left behind"
         );
@@ -364,12 +520,12 @@ mod tests {
     #[tokio::test]
     async fn recover_position_ignores_a_truncated_bare_segment() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = DiskFs::new(dir.path().to_path_buf(), SEG);
         write_complete(dir.path(), 0);
         std::fs::write(dir.path().join(seg(1).format()), vec![0xAB; 4]).unwrap();
 
+        let disk = DiskFs::new(dir.path().to_path_buf(), SEG).unwrap();
         assert_eq!(
-            disk.recover_position().await.unwrap(),
+            disk.recover_position().await,
             Some(SEG),
             "a short bare file is a crash between write and rename, not a segment"
         );

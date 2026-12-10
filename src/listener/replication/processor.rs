@@ -10,7 +10,6 @@
 //!
 //! Runs in a fully synchronous loop to minimize dispatching overhead.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -19,7 +18,7 @@ use anyhow::Result;
 
 use super::{STATUS_UPDATE_INTERVAL, SyncReplicationConn, WalEvent, WalRecv};
 use crate::listener::SharedState;
-use crate::listener::localstore::SyncSegmentWriter;
+use crate::listener::localstore::{DiskFs, SyncSegmentWriter};
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::conn::PgConfig;
 
@@ -108,7 +107,7 @@ enum SessionEnd {
 
 pub(crate) struct WalProcessor {
     /// Local directory that holds retained + partial WAL segments and history files
-    archive_dir: PathBuf,
+    disk: DiskFs,
     /// The primary connection parameters; mutated on re-target (primary failover)
     cfg: PgConfig,
     /// Physical replication slot name
@@ -127,9 +126,8 @@ pub(crate) struct WalProcessor {
 
 /// Settings fixed at startup. The primary's `PgConfig` stays apart: re-target changes it.
 pub(crate) struct ProcessorConfig {
-    pub archive_dir: PathBuf,
+    pub disk: DiskFs,
     pub slot_name: String,
-    pub seg_size: u64,
     pub tcp_user_timeout: Duration,
     pub stamp_delay: Duration,
 }
@@ -142,19 +140,18 @@ impl WalProcessor {
         shutdown: Arc<AtomicBool>,
     ) -> Self {
         let ProcessorConfig {
-            archive_dir,
+            disk,
             slot_name,
-            seg_size,
             tcp_user_timeout,
             stamp_delay,
         } = config;
         let applied_target_epoch =
             AtomicU64::new(shared_state.target_primary_epoch.load(Ordering::Acquire));
         Self {
-            archive_dir,
+            seg_size: disk.seg_size(),
+            disk,
             cfg,
             slot_name,
-            seg_size,
             shared_state,
             shutdown,
             applied_target_epoch,
@@ -167,12 +164,7 @@ impl WalProcessor {
     /// at the recovery time.
     pub(crate) fn run(mut self, recovery_lsn: Option<u64>) -> Result<()> {
         let mut recovery_lsn = recovery_lsn.map(|r| align(r, self.seg_size));
-        let mut writer = SyncSegmentWriter::new(
-            1,
-            self.archive_dir.clone(),
-            self.seg_size,
-            recovery_lsn.unwrap_or(0),
-        )?;
+        let mut writer = SyncSegmentWriter::new(1, self.disk.clone(), recovery_lsn.unwrap_or(0))?;
 
         let mut last_timeline: Option<u32> = None;
         let mut stamp_needed = false;
@@ -676,7 +668,8 @@ mod tests {
     fn processor_for(shared_state: Arc<SharedState>) -> WalProcessor {
         use walrus::pg::replication::tls::{SslMode, TlsParams};
         WalProcessor {
-            archive_dir: PathBuf::from("."),
+            disk: DiskFs::new(std::path::PathBuf::from("."), 16).unwrap(),
+            seg_size: 16,
             cfg: PgConfig {
                 host: "localhost".into(),
                 port: 5432,
@@ -688,7 +681,6 @@ mod tests {
                 tls: TlsParams::default(),
             },
             slot_name: "test".into(),
-            seg_size: 16,
             shared_state,
             shutdown: Arc::new(AtomicBool::new(false)),
             applied_target_epoch: AtomicU64::new(0),
@@ -700,7 +692,8 @@ mod tests {
     #[test]
     fn status_lsns_caps_flush_at_ceiling_and_write() {
         let dir = tempfile::tempdir().unwrap();
-        let mut w = SyncSegmentWriter::new(1, dir.path().to_path_buf(), 16, 0).unwrap();
+        let disk = DiskFs::new(dir.path().to_path_buf(), 16).unwrap();
+        let mut w = SyncSegmentWriter::new(1, disk, 0).unwrap();
         w.write(0, &[0xAB; 8]).unwrap(); // received/write position = 8
         let shared_state = Arc::new(SharedState::default());
         shared_state.fsyncd_lsn.store(6, Ordering::Release);

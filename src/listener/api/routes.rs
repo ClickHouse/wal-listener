@@ -397,7 +397,7 @@ mod tests {
     #[tokio::test]
     async fn upload_arms_the_archive_request_for_the_disk_manager() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = crate::listener::localstore::DiskFs::new(dir.path().to_path_buf(), 16);
+        let disk = crate::listener::localstore::DiskFs::new(dir.path().to_path_buf(), 16).unwrap();
         std::fs::write(
             dir.path().join(
                 walrus::pg::wal::segment::SegmentName {
