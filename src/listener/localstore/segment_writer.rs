@@ -1,6 +1,5 @@
 //! The synchronous WAL segment writer.
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -9,12 +8,12 @@ use anyhow::{Context, Result};
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::wal::segment::SegmentName;
 
-use super::recovery_mark;
+use super::{DiskFs, recovery_mark};
 
 pub(crate) struct SyncSegmentWriter {
     seg_size: u64,
     timeline: u32,
-    archive_dir: PathBuf,
+    disk: DiskFs,
     current: Option<CurrentSegment>,
     /// Highest WAL LSN received (write position). Reset to the restart LSN on a
     /// timeline switch / reconnect.
@@ -30,23 +29,17 @@ pub(crate) struct SyncSegmentWriter {
 struct CurrentSegment {
     name: SegmentName,
     file: std::fs::File,
-    path: PathBuf,
     bytes_written: u64,
 }
 
 impl SyncSegmentWriter {
-    pub(crate) fn new(
-        timeline: u32,
-        archive_dir: PathBuf,
-        seg_size: u64,
-        start_lsn: u64,
-    ) -> Result<Self> {
-        std::fs::create_dir_all(&archive_dir)
-            .with_context(|| format!("create_dir_all {}", archive_dir.display()))?;
+    pub(crate) fn new(timeline: u32, disk: DiskFs, start_lsn: u64) -> Result<Self> {
+        std::fs::create_dir_all(disk.root())
+            .with_context(|| format!("create_dir_all {}", disk.root().display()))?;
         Ok(Self {
-            seg_size,
+            seg_size: disk.seg_size(),
             timeline,
-            archive_dir,
+            disk,
             current: None,
             received_lsn: start_lsn,
             fsyncs: 0,
@@ -116,21 +109,11 @@ impl SyncSegmentWriter {
         let seg = self.segment_for_lsn(lsn);
 
         // Clear the recovery mark once new writes starting.
-        recovery_mark::clear(&self.archive_dir);
-        let path = self.archive_dir.join(format!("{}.partial", seg.format()));
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("open {}", path.display()))?;
-        // Pre-extend to seg_size so partial-tail writes leave a zero pad.
-        file.set_len(self.seg_size)?;
+        recovery_mark::clear(self.disk.root());
+        let file = self.disk.create_partial(seg)?;
         self.current = Some(CurrentSegment {
             name: seg,
             file,
-            path,
             bytes_written: 0,
         });
         Ok(())
@@ -141,16 +124,12 @@ impl SyncSegmentWriter {
         let Some(cur) = self.current.take() else {
             return Ok(());
         };
-        let CurrentSegment {
-            name, file, path, ..
-        } = cur;
+        let CurrentSegment { name, file, .. } = cur;
         let started = Instant::now();
         file.sync_all()?;
         self.count_fsync(started);
         drop(file);
-        let dst = self.archive_dir.join(name.format());
-        std::fs::rename(&path, &dst)
-            .with_context(|| format!("rename {} -> {}", path.display(), dst.display()))?;
+        self.disk.complete_partial(name)?;
         tracing::info!(
             target = "wal_receive",
             "segment {} complete, retained",
@@ -182,21 +161,20 @@ impl SyncSegmentWriter {
         let CurrentSegment {
             name,
             file,
-            path,
             bytes_written,
         } = cur;
         file.sync_all()?;
         let start = name.start_lsn(self.seg_size);
         if bytes_written == 0 {
             drop(file);
-            let _ = std::fs::remove_file(&path);
-            recovery_mark::clear(&self.archive_dir);
+            self.disk.remove_partial(name);
+            recovery_mark::clear(self.disk.root());
             return Ok(Some(start));
         }
         let durable = start + bytes_written;
         // Persist recovery marker.
         if let Err(e) =
-            recovery_mark::record(&self.archive_dir, &file, &name, durable, bytes_written)
+            recovery_mark::record(self.disk.root(), &file, &name, durable, bytes_written)
         {
             tracing::warn!(
                 target = "wal_receive",
@@ -234,7 +212,7 @@ mod tests {
     use super::*;
 
     fn writer(dir: &std::path::Path, seg_size: u64) -> SyncSegmentWriter {
-        SyncSegmentWriter::new(1, dir.to_path_buf(), seg_size, 0).unwrap()
+        SyncSegmentWriter::new(1, DiskFs::new(dir.to_path_buf(), seg_size).unwrap(), 0).unwrap()
     }
 
     #[test]
@@ -373,9 +351,9 @@ mod tests {
             "the mark names the partial, the LSN, and a CRC of its valid prefix"
         );
 
-        let disk = super::super::fs::DiskFs::new(dir.path().to_path_buf(), seg_size);
+        let disk = DiskFs::new(dir.path().to_path_buf(), seg_size).unwrap();
         assert_eq!(
-            disk.recover_position().await.unwrap(),
+            disk.recover_position().await,
             Some(5),
             "restart recovers the fsync'd LSN"
         );

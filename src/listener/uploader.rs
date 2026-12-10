@@ -7,7 +7,6 @@
 //!   retained segments to the MAIN archive (`wal_005/`), create-if-absent, to keep disk
 //!   use under control when the primary's archiver stalls.
 
-use std::path::Path;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
@@ -23,7 +22,7 @@ use walrus::pg::wal::segment::SegmentName;
 use walrus::storage::{DynStorage, PutIfAbsentOutcome};
 
 use super::SharedState;
-use super::localstore::{DiskFs, RetainedSeg, upload_mark};
+use super::localstore::{DiskFs, upload_mark};
 
 /// The dedicated DR-tail prefix under the configured object-store prefix.
 const DR_TAIL_SUBDIR: &str = "dr-tail";
@@ -72,11 +71,7 @@ impl Uploader {
     /// (0 = none); `upload.mark` records what previous calls already delivered, so a
     /// retry resumes above it and the gate never regresses.
     pub(crate) async fn upload_tail(&self, from_lsn: u64, to_lsn: u64) -> Result<(usize, u64)> {
-        let all = self
-            .disk
-            .list_retained()
-            .await
-            .context("list retained segments")?;
+        let all = self.disk.list_retained();
         let delivered = upload_mark::read(self.disk.root()).await;
 
         // Restrict to to_lsn's timeline
@@ -93,9 +88,9 @@ impl Uploader {
             .filter(|(seg, _)| seg.timeline == gate_timeline)
             .map_or(0, |(_, lsn)| lsn);
 
-        let on_timeline: Vec<RetainedSeg> = all
+        let on_timeline: Vec<SegmentName> = all
             .into_iter()
-            .filter(|s| s.name.timeline == gate_timeline)
+            .filter(|s| s.timeline == gate_timeline)
             .collect();
 
         // The contiguous run to upload, anchored at whichever is higher: what a
@@ -104,29 +99,25 @@ impl Uploader {
         let run = Self::build_durable_sequence(&on_timeline, anchor, to_lsn, self.seg_size);
         let mut uploaded_cnt = 0usize;
         let mut durable_ceiling = resumed;
-        for segment in &run {
-            let key = self.object_key(&segment.name, Some(DR_TAIL_SUBDIR));
+        for segment in run {
+            let key = self.object_key(&segment, Some(DR_TAIL_SUBDIR));
             // Last-write-wins: the tail may be re-pushed as the frontier advances.
-            if let Err(e) = self
-                .put_segment(&segment.path, &key, PutMode::Overwrite)
-                .await
-            {
+            if let Err(e) = self.put_segment(segment, &key, PutMode::Overwrite).await {
                 // A failed PUT breaks the durable run — every segment above it is
                 // unreachable for the candidate. Stop
                 tracing::warn!(
                     target = "sync_replica_api",
                     "dr-tail: put {} failed: {e:#}",
-                    segment.name.format()
+                    segment.format()
                 );
                 break;
             }
             uploaded_cnt += 1;
             // Raise and record S3 uploaded LSN to the end of uploaded segment.
             durable_ceiling =
-                (segment.name.start_lsn(self.seg_size) + self.seg_size).max(durable_ceiling);
+                (segment.start_lsn(self.seg_size) + self.seg_size).max(durable_ceiling);
             if let Err(e) =
-                upload_mark::write(self.disk.root(), &segment.name, durable_ceiling.min(to_lsn))
-                    .await
+                upload_mark::write(self.disk.root(), &segment, durable_ceiling.min(to_lsn)).await
             {
                 tracing::warn!(
                     target = "sync_replica_api",
@@ -155,13 +146,9 @@ impl Uploader {
         &self,
         last_archived: Option<SegmentName>,
         max_segments: usize,
-    ) -> Result<ArchiveOutcome> {
-        let retained = self
-            .disk
-            .list_complete()
-            .await
-            .context("scan retained segments")?;
-        let already = self.disk.list_archived().await?;
+    ) -> ArchiveOutcome {
+        let retained = self.disk.list_complete();
+        let already = self.disk.list_archived();
 
         // Candidates: complete segments the primary's archived gate does not already prove
         // durable (or all of them when it has archived nothing) that we haven't archived
@@ -180,8 +167,7 @@ impl Uploader {
         let mut archived_gate = None;
         for seg in candidates {
             let key = self.object_key(&seg, None);
-            let path = self.disk.segment_path(&seg);
-            match self.put_segment(&path, &key, PutMode::IfAbsent).await {
+            match self.put_segment(seg, &key, PutMode::IfAbsent).await {
                 Ok(PutIfAbsentOutcome::Created) => uploaded += 1,
                 // Someone (usually the primary) already archived it;
                 // mark it archived too.
@@ -209,12 +195,12 @@ impl Uploader {
         // `drained`: every candidate this pass could see is now durable in the shared
         // archive. A filled batch may have left more behind, and an error definitely did.
         let drained = !failed && uploaded + skipped < max_segments;
-        Ok(ArchiveOutcome {
+        ArchiveOutcome {
             updated_gate: archived_gate,
             uploaded,
             skipped,
             drained,
-        })
+        }
     }
 
     /// Make the stored stamp match the replication loop's request, retrying until it does.
@@ -323,11 +309,14 @@ impl Uploader {
     /// (fallback) reports whether it created the object or found it already present.
     async fn put_segment(
         &self,
-        path: &Path,
+        name: SegmentName,
         key: &str,
         mode: PutMode,
     ) -> Result<PutIfAbsentOutcome> {
-        let (file, size) = self.disk.open_reader(path).await?;
+        let (file, size) = self
+            .disk
+            .open_reader(name, matches!(mode, PutMode::IfAbsent))
+            .await?;
         let (body, size_hint) = archive_object_body(&self.settings, file, size);
         match mode {
             PutMode::Overwrite => {
@@ -374,25 +363,25 @@ impl Uploader {
     /// correct — the common standby-behind shape (the lagging `from` sits below
     /// `last_archived`, which the disk manager pruned).
     fn build_durable_sequence(
-        segs: &[RetainedSeg],
+        segs: &[SegmentName],
         from_lsn: u64,
         to_lsn: u64,
         seg_size: u64,
-    ) -> Vec<RetainedSeg> {
+    ) -> Vec<SegmentName> {
         // 1. Calculate first and last segments
-        let index = |s: &RetainedSeg| s.name.start_lsn(seg_size) / seg_size;
+        let index = |s: &SegmentName| s.start_lsn(seg_size) / seg_size;
         let (from_seg, gate_seg) = (from_lsn / seg_size, to_lsn / seg_size);
 
         // 2. Sort segments starting with from_seg
-        let mut anchored: Vec<RetainedSeg> = segs
+        let mut anchored: Vec<SegmentName> = segs
             .iter()
             .filter(|&s| index(s) >= from_seg)
-            .cloned()
+            .copied()
             .collect();
         anchored.sort_by_key(|s| index(s));
 
         // 3. Walk the maximal contiguous run, stopping before the first hole and at the gate.
-        let mut run: Vec<RetainedSeg> = Vec::new();
+        let mut run: Vec<SegmentName> = Vec::new();
         for s in anchored {
             let i = index(&s);
             if run.last().is_some_and(|prev| i != index(prev) + 1) {
@@ -432,13 +421,13 @@ fn archive_object_body(
 /// in-flight gate segment). `None` when no retained segment covers it. (An LSN
 /// carries no timeline of its own, so it's resolved via the covering segment.)
 /// Resolve the timeline of the segment covering `lsn`, preferring the latest timeline.
-fn timeline_from_lsn(segs: &[RetainedSeg], lsn: u64, seg_size: u64) -> Option<u32> {
+fn timeline_from_lsn(segs: &[SegmentName], lsn: u64, seg_size: u64) -> Option<u32> {
     segs.iter()
         .filter(|s| {
-            let start = s.name.start_lsn(seg_size);
+            let start = s.start_lsn(seg_size);
             lsn >= start && lsn < start + seg_size
         })
-        .map(|s| s.name.timeline)
+        .map(|s| s.timeline)
         .max()
 }
 
@@ -449,16 +438,9 @@ mod tests {
 
     const SEG: u64 = 16 * 1024 * 1024; // 16 MiB
 
-    /// Build a RetainedSeg for timeline 1, global segment `g` (16 MiB segs).
-    fn seg(g: u64) -> RetainedSeg {
-        let log_id = (g * SEG) >> 32;
-        let seg_no = ((g * SEG) & 0xFFFF_FFFF) / SEG;
-        let name =
-            SegmentName::parse(&format!("{:08X}{:08X}{:08X}", 1u32, log_id, seg_no)).unwrap();
-        RetainedSeg {
-            path: PathBuf::from(format!("/x/{}", name.format())),
-            name,
-        }
+    /// Build a SegmentName for timeline 1, global segment `g` (16 MiB segs).
+    fn seg(g: u64) -> SegmentName {
+        SegmentName::from_lsn(1, g * SEG, SEG)
     }
 
     fn lsn_in(g: u64, off: u64) -> u64 {
@@ -467,8 +449,8 @@ mod tests {
 
     #[test]
     fn seg_start_lsn_roundtrips() {
-        assert_eq!(seg(5).name.start_lsn(SEG), 5 * SEG);
-        assert_eq!(seg(5).name.timeline, 1);
+        assert_eq!(seg(5).start_lsn(SEG), 5 * SEG);
+        assert_eq!(seg(5).timeline, 1);
     }
 
     #[test]
@@ -477,7 +459,7 @@ mod tests {
         // from = 0 (unanchored), so the whole retained run is considered.
         let segs = [seg(3), seg(4), seg(6)];
         let run = Uploader::build_durable_sequence(&segs, 0, lsn_in(6, 0), SEG);
-        let starts: Vec<u64> = run.iter().map(|s| s.name.start_lsn(SEG) / SEG).collect();
+        let starts: Vec<u64> = run.iter().map(|s| s.start_lsn(SEG) / SEG).collect();
         assert_eq!(starts, vec![3, 4]);
     }
 
@@ -486,7 +468,7 @@ mod tests {
         // gate beyond all retained segments → no in-flight; take the whole run.
         let segs = [seg(3), seg(4)];
         let run = Uploader::build_durable_sequence(&segs, 0, lsn_in(9, 0), SEG);
-        let starts: Vec<u64> = run.iter().map(|s| s.name.start_lsn(SEG) / SEG).collect();
+        let starts: Vec<u64> = run.iter().map(|s| s.start_lsn(SEG) / SEG).collect();
         assert_eq!(starts, vec![3, 4]);
     }
 
@@ -498,7 +480,7 @@ mod tests {
         // build_durable_sequence anchors at `from`, dropping 3, and delivers 10..=12.
         let segs = [seg(3), seg(10), seg(11), seg(12)];
         let run = Uploader::build_durable_sequence(&segs, lsn_in(10, 0), lsn_in(12, 4096), SEG);
-        let starts: Vec<u64> = run.iter().map(|s| s.name.start_lsn(SEG) / SEG).collect();
+        let starts: Vec<u64> = run.iter().map(|s| s.start_lsn(SEG) / SEG).collect();
         assert_eq!(starts, vec![10, 11, 12]);
     }
 
@@ -510,7 +492,7 @@ mod tests {
         // (the old gap-at-from guard wrongly returned empty here → RPO loss).
         let segs = [seg(11), seg(12)];
         let run = Uploader::build_durable_sequence(&segs, lsn_in(10, 0), lsn_in(12, 0), SEG);
-        let starts: Vec<u64> = run.iter().map(|s| s.name.start_lsn(SEG) / SEG).collect();
+        let starts: Vec<u64> = run.iter().map(|s| s.start_lsn(SEG) / SEG).collect();
         assert_eq!(starts, vec![11, 12]);
     }
 
@@ -520,7 +502,7 @@ mod tests {
         // lowest segment, stopping at the in-flight (gate) segment.
         let segs = [seg(3), seg(4), seg(5)];
         let run = Uploader::build_durable_sequence(&segs, 0, lsn_in(5, 4096), SEG);
-        let starts: Vec<u64> = run.iter().map(|s| s.name.start_lsn(SEG) / SEG).collect();
+        let starts: Vec<u64> = run.iter().map(|s| s.start_lsn(SEG) / SEG).collect();
         assert_eq!(starts, vec![3, 4, 5]);
     }
 
@@ -530,7 +512,7 @@ mod tests {
         // gate stays below `to` (RPO>0 reported truthfully, not over-claimed).
         let segs = [seg(10), seg(12)];
         let run = Uploader::build_durable_sequence(&segs, lsn_in(10, 0), lsn_in(12, 4096), SEG);
-        let starts: Vec<u64> = run.iter().map(|s| s.name.start_lsn(SEG) / SEG).collect();
+        let starts: Vec<u64> = run.iter().map(|s| s.start_lsn(SEG) / SEG).collect();
         assert_eq!(starts, vec![10]);
     }
 
@@ -542,19 +524,12 @@ mod tests {
         assert_eq!(timeline_from_lsn(&segs, lsn_in(99, 0), SEG), None);
     }
 
-    /// Build a RetainedSeg on an explicit timeline, so overlapping windows can be modelled.
-    fn seg_tl(tl: u32, g: u64, partial: bool) -> RetainedSeg {
-        let log_id = (g * SEG) >> 32;
-        let seg_no = ((g * SEG) & 0xFFFF_FFFF) / SEG;
-        let name = SegmentName::parse(&format!("{tl:08X}{log_id:08X}{seg_no:08X}")).unwrap();
-        let suffix = if partial { ".partial" } else { "" };
-        RetainedSeg {
-            path: PathBuf::from(format!("/x/{}{}", name.format(), suffix)),
-            name,
-        }
+    /// Build a SegmentName on an explicit timeline, so overlapping windows can be modelled.
+    fn seg_tl(tl: u32, g: u64) -> SegmentName {
+        SegmentName::from_lsn(tl, g * SEG, SEG)
     }
 
-    /// A timeline switch leaves the retired timeline's abandoned partial describing the
+    /// A timeline switch leaves the retired timeline's segment describing the
     /// SAME LSN window as the live timeline's segment. Resolution must pick the live
     /// (highest) timeline regardless of iteration order, or `upload_tail` ships WAL from a
     /// diverged history as the recovery tail.
@@ -562,21 +537,21 @@ mod tests {
     fn timeline_from_lsn_prefers_the_live_timeline_on_overlapping_windows() {
         let gate = lsn_in(7, 128);
 
-        // retired partial first in iteration order
-        let segs = [seg_tl(3, 7, true), seg_tl(4, 7, false)];
+        // retired timeline first in iteration order
+        let segs = [seg_tl(3, 7), seg_tl(4, 7)];
         assert_eq!(timeline_from_lsn(&segs, gate, SEG), Some(4));
 
         // and with the order reversed — the result must not depend on readdir order
-        let segs = [seg_tl(4, 7, false), seg_tl(3, 7, true)];
+        let segs = [seg_tl(4, 7), seg_tl(3, 7)];
         assert_eq!(timeline_from_lsn(&segs, gate, SEG), Some(4));
 
         // three-deep history resolves to the newest
-        let segs = [seg_tl(2, 7, true), seg_tl(5, 7, false), seg_tl(3, 7, true)];
+        let segs = [seg_tl(2, 7), seg_tl(5, 7), seg_tl(3, 7)];
         assert_eq!(timeline_from_lsn(&segs, gate, SEG), Some(5));
     }
 
-    #[tokio::test]
-    async fn list_retained_collects_bare_and_partial_skips_others() {
+    #[test]
+    fn list_retained_collects_bare_and_partial_skips_others() {
         let dir = tempfile::tempdir().unwrap();
         let bare = SegmentName::parse("000000010000000000000003")
             .unwrap()
@@ -591,21 +566,18 @@ mod tests {
         // The recovery watermark is sidecar metadata, never an uploadable segment
         std::fs::write(dir.path().join("recovery.mark"), b"x").unwrap();
 
-        let mut got = DiskFs::new(dir.path().to_path_buf(), SEG)
-            .list_retained()
-            .await
-            .unwrap();
-        got.sort_by_key(|s| s.name.start_lsn(SEG));
-        let names: Vec<String> = got.iter().map(|s| s.name.format()).collect();
+        let got = DiskFs::new(dir.path().to_path_buf(), SEG)
+            .unwrap()
+            .list_retained();
+        let names: Vec<String> = got.iter().map(|s| s.format()).collect();
         assert_eq!(names, vec![bare, partial]);
     }
 
-    #[tokio::test]
-    async fn list_retained_missing_dir_is_empty() {
+    #[test]
+    fn list_retained_missing_dir_is_empty() {
         let got = DiskFs::new(PathBuf::from("/no/such/dir/walrus-test"), SEG)
-            .list_retained()
-            .await
-            .unwrap();
+            .unwrap()
+            .list_retained();
         assert!(got.is_empty());
     }
 }
@@ -613,6 +585,7 @@ mod tests {
 #[cfg(test)]
 mod fallback_tests {
     use super::*;
+    use crate::listener::localstore::SyncSegmentWriter;
     use std::sync::Arc;
     use walrus::storage::DynStorage;
 
@@ -631,7 +604,7 @@ mod fallback_tests {
         for n in segs {
             std::fs::write(dir.join(seg(*n).format()), vec![0u8; 16]).unwrap();
         }
-        let disk = DiskFs::new(dir.to_path_buf(), 16);
+        let disk = DiskFs::new(dir.to_path_buf(), 16).unwrap();
         let store: DynStorage = Arc::new(crate::listener::test_support::CreateIfAbsentFs::new(
             dir.join("store"),
         ));
@@ -667,7 +640,7 @@ mod fallback_tests {
             crate::listener::test_support::CreateIfAbsentFs::new(dir.path().join("store"))
                 .forbidding_head(),
         );
-        let disk = DiskFs::new(dir.path().to_path_buf(), 16);
+        let disk = DiskFs::new(dir.path().to_path_buf(), 16).unwrap();
         let up = Uploader::new(store, WalrusSettings::default(), disk);
         up.upload_and_write_stamp(1, 0, 20, || true).await.unwrap();
 
@@ -769,16 +742,13 @@ mod fallback_tests {
         up.disk.mark_archived(&seg(3)).await.unwrap();
 
         // Cap at 2 → only the two lowest candidates (2, 4) upload this pass; 5 waits.
-        let o = up
-            .archive_completed_segments(Some(seg(1)), 2)
-            .await
-            .unwrap();
+        let o = up.archive_completed_segments(Some(seg(1)), 2).await;
         assert_eq!((o.uploaded, o.skipped), (2, 0));
         assert!(!o.drained, "the batch filled, so 5 may still be waiting");
 
         // 2 and 4 now carry `.done` markers (plus the pre-existing 3); 1 is below the
         // gate and 5 is beyond the cap, so neither is archived.
-        let archived = up.disk.list_archived().await.unwrap();
+        let archived = up.disk.list_archived();
         assert_eq!(archived.len(), 3);
         assert!(archived.contains(&seg(2)));
         assert!(archived.contains(&seg(3)));
@@ -802,8 +772,7 @@ mod fallback_tests {
 
         let o = up
             .archive_completed_segments(Some(newer_timeline_gate), 128)
-            .await
-            .unwrap();
+            .await;
 
         assert_eq!(
             (o.uploaded, o.skipped),
@@ -821,19 +790,15 @@ mod fallback_tests {
         let dir = tempfile::tempdir().unwrap();
         let up = uploader_with(dir.path(), &[1, 2, 3]);
         // The in-flight segment: full-size on disk (pre-extended) but still `.partial`.
-        std::fs::write(
-            dir.path().join(format!("{}.partial", seg(4).format())),
-            vec![0u8; 16],
-        )
-        .unwrap();
+        let lsn = seg(4).start_lsn(16);
+        SyncSegmentWriter::new(1, up.disk.clone(), lsn)
+            .unwrap()
+            .write(lsn, &[0; 8])
+            .unwrap();
 
         // What `POST /v1/upload` does, then what the armed sweep does.
         up.upload_tail(0, 4 * 16).await.unwrap();
-        let archived = up
-            .archive_completed_segments(None, 128)
-            .await
-            .unwrap()
-            .uploaded;
+        let archived = up.archive_completed_segments(None, 128).await.uploaded;
 
         // dr-tail carries all four, the partial under its BARE name (what the candidate
         // replays); the main archive carries only the three complete ones.
@@ -848,7 +813,7 @@ mod fallback_tests {
             "the partial must never reach the main archive: {main:?}"
         );
         // No `.done` for the partial either — it is not durable in the shared archive.
-        assert!(!up.disk.list_archived().await.unwrap().contains(&seg(4)));
+        assert!(!up.disk.list_archived().contains(&seg(4)));
     }
 
     /// A recoverability failure must never become an RPO failure. Here that is
@@ -874,11 +839,11 @@ mod fallback_tests {
         let up2 = Uploader::new(
             failing,
             WalrusSettings::default(),
-            DiskFs::new(dir2.path().to_path_buf(), 16),
+            DiskFs::new(dir2.path().to_path_buf(), 16).unwrap(),
         );
 
         let tail = up2.upload_tail(0, 3 * 16).await.unwrap();
-        let o = up2.archive_completed_segments(None, 128).await.unwrap();
+        let o = up2.archive_completed_segments(None, 128).await;
 
         assert_eq!(
             tail, baseline,
@@ -890,7 +855,7 @@ mod fallback_tests {
             "a failed PUT must not report the backlog drained"
         );
         // Nothing was marked durable, so the next sweep retries the whole backlog.
-        assert!(up2.disk.list_archived().await.unwrap().is_empty());
+        assert!(up2.disk.list_archived().is_empty());
     }
 
     #[tokio::test]
@@ -902,9 +867,11 @@ mod fallback_tests {
             (2, 2 * 16 + 8)
         );
 
-        for n in [3u32, 4] {
-            std::fs::write(dir.path().join(seg(n).format()), vec![0u8; 16]).unwrap();
-        }
+        let lsn = seg(3).start_lsn(16);
+        SyncSegmentWriter::new(1, up.disk.clone(), lsn)
+            .unwrap()
+            .write(lsn, &[0; 32])
+            .unwrap();
 
         assert_eq!(
             up.upload_tail(0, 4 * 16 + 8).await.unwrap(),
@@ -920,9 +887,10 @@ mod fallback_tests {
         let gate = 3 * 16 + 8;
         assert_eq!(up.upload_tail(0, gate).await.unwrap(), (3, gate));
 
-        for n in [1u32, 2, 3] {
-            std::fs::remove_file(dir.path().join(seg(n).format())).unwrap();
-        }
+        up.disk
+            .remove_segments(vec![seg(1), seg(2), seg(3)])
+            .await
+            .unwrap();
 
         assert_eq!(
             up.upload_tail(0, gate).await.unwrap(),
@@ -934,13 +902,13 @@ mod fallback_tests {
     #[tokio::test]
     async fn upload_tail_ignores_a_mark_from_another_timeline() {
         let dir = tempfile::tempdir().unwrap();
-        let up = uploader_with(dir.path(), &[]);
         let newer = SegmentName {
             timeline: 2,
             log_id: 0,
             seg_no: 1,
         };
         std::fs::write(dir.path().join(newer.format()), vec![0u8; 16]).unwrap();
+        let up = uploader_with(dir.path(), &[]);
         upload_mark::write(dir.path(), &seg(9), 9 * 16)
             .await
             .unwrap();
@@ -959,7 +927,7 @@ mod fallback_tests {
         let dir = tempfile::tempdir().unwrap();
         let up = uploader_with(dir.path(), &[1, 2, 3]);
 
-        let outcome = up.archive_completed_segments(None, 128).await.unwrap();
+        let outcome = up.archive_completed_segments(None, 128).await;
         assert_eq!(outcome.updated_gate, Some(seg(3)));
 
         let empty = uploader_with(&dir.path().join("none"), &[]);
@@ -967,7 +935,6 @@ mod fallback_tests {
             empty
                 .archive_completed_segments(None, 128)
                 .await
-                .unwrap()
                 .updated_gate,
             None,
             "nothing archived, nothing to report"
@@ -980,8 +947,8 @@ mod fallback_tests {
         let dir = tempfile::tempdir().unwrap();
         let up = uploader_with(dir.path(), &[1, 2, 3]);
 
-        let first = up.archive_completed_segments(None, 128).await.unwrap();
-        let second = up.archive_completed_segments(None, 128).await.unwrap();
+        let first = up.archive_completed_segments(None, 128).await;
+        let second = up.archive_completed_segments(None, 128).await;
 
         assert_eq!((first.uploaded, first.skipped, first.drained), (3, 0, true));
         assert_eq!(
@@ -996,7 +963,6 @@ mod fallback_tests {
     #[tokio::test]
     async fn archive_phase_covers_past_timelines() {
         let dir = tempfile::tempdir().unwrap();
-        let up = uploader_with(dir.path(), &[1]);
         for tl in [2u32, 3] {
             let s = SegmentName {
                 timeline: tl,
@@ -1006,11 +972,8 @@ mod fallback_tests {
             std::fs::write(dir.path().join(s.format()), vec![0u8; 16]).unwrap();
         }
 
-        let uploaded = up
-            .archive_completed_segments(None, 128)
-            .await
-            .unwrap()
-            .uploaded;
+        let up = uploader_with(dir.path(), &[1]);
+        let uploaded = up.archive_completed_segments(None, 128).await.uploaded;
 
         assert_eq!(uploaded, 3, "one segment per timeline");
         assert_eq!(objects_under(dir.path(), "wal_005").len(), 3);

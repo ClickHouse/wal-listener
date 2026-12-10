@@ -15,9 +15,7 @@
 //!    disk grow unbounded.
 //!
 //! The whole sweep runs on one detached task so it never delays the peer-health poll;
-//! all fs access goes through [`super::DiskFs`] (`tokio::fs`) and uploads through the
-//! [`Uploader`]. The pure decisions (`durable_prefix_len`, `fallback_needed`,
-//! `backpressure_ceiling`) are unit-tested here.
+//! all fs access goes through [`super::DiskFs`] and uploads through [`Uploader`].
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -67,10 +65,6 @@ struct RetainBudgets {
 /// runs off the poller's slow tick.
 pub(crate) struct DiskManager {
     shared_state: Arc<SharedState>,
-    /// The local partials store — scans + prunes go through it (the only fs owner).
-    /// The self-archived set (segments made durable in S3 by fallback archival, so safe
-    /// to prune above the primary's gate) is read from their on-disk `<seg>.done`
-    /// markers via `DiskFs`, so it survives restart.
     disk: DiskFs,
     /// The S3 upload handle; fallback archival drives its `archive_completed_segments` lane inline
     /// during the sweep when the primary's archiver looks stalled.
@@ -173,45 +167,33 @@ impl DiskManager {
         // 1. Prune what the primary (or a prior fallback) already made durable.
         let remaining = self.prune_durable(last_archived).await?;
 
-        // 2. Fallback archival: either a DR-tail push `requested` it (consumed by `sweep`),
-        // or the archiver looks stalled on its own.
+        // 2. Fallback archival on request or archiver stall.
         let mut drained = true;
         let remaining = if requested || self.archiver_fallback_needed(&remaining).await? {
-            match self
+            let outcome = self
                 .uploader
                 .archive_completed_segments(last_archived, FALLBACK_BATCH_MAX)
-                .await
-            {
-                Ok(outcome) => {
-                    let why = if requested {
-                        "DR-tail request"
-                    } else {
-                        "archiver stall"
-                    };
-                    tracing::info!(
-                        target = "sync_replica",
-                        "fallback archival ({why}): uploaded {}, skipped {} \
-                         already-present segment(s) to the shared archive",
-                        outcome.uploaded,
-                        outcome.skipped
-                    );
-                    drained = outcome.drained;
-                    if let Some(seg) = outcome.updated_gate {
-                        self.shared_state.archived_gate.fetch_max(
-                            seg.start_lsn(self.disk.seg_size()) + self.disk.seg_size(),
-                            Ordering::Release,
-                        );
-                    }
-                    self.persist_archived_gate().await;
-                    // 3. Prune what we just made durable.
-                    self.prune_durable(last_archived).await?
-                }
-                Err(e) => {
-                    tracing::warn!(target = "sync_replica", "fallback archival: {e:#}");
-                    drained = false;
-                    remaining
-                }
+                .await;
+            let why = if requested {
+                "DR-tail request"
+            } else {
+                "archiver stall"
+            };
+            tracing::info!(
+                target = "sync_replica",
+                "fallback archival ({why}): uploaded {}, skipped {} already-present segment(s) to the shared archive",
+                outcome.uploaded,
+                outcome.skipped
+            );
+            drained = outcome.drained;
+            if let Some(seg) = outcome.updated_gate {
+                self.shared_state.archived_gate.fetch_max(
+                    seg.start_lsn(self.disk.seg_size()) + self.disk.seg_size(),
+                    Ordering::Release,
+                );
             }
+            self.persist_archived_gate().await;
+            self.prune_durable(last_archived).await?
         } else {
             remaining
         };
@@ -236,7 +218,7 @@ impl DiskManager {
         }
 
         // 4. Hard cap (last resort) + back-pressure on what truly remains.
-        let remaining = self.hard_cap(remaining).await;
+        let remaining = self.hard_cap(remaining).await?;
         Ok(self.backpressure_ceiling(remaining.len(), frontier, current_ceiling))
     }
 
@@ -245,8 +227,8 @@ impl DiskManager {
     /// stops at the first not-yet-durable segment so a `wal-fetch` chain keeps no hole;
     /// each removal drops the segment's marker. Returns the still-retained tail.
     async fn prune_durable(&self, gate: Option<SegmentName>) -> Result<Vec<SegmentName>> {
-        let complete = self.disk.list_complete().await?;
-        let archived = self.disk.list_archived().await?;
+        let complete = self.disk.list_complete();
+        let archived = self.disk.list_archived();
         let durable = complete
             .iter()
             .copied()
@@ -255,7 +237,10 @@ impl DiskManager {
             })
             .count();
         if durable > 0 {
-            let n = self.disk.remove_segments(&complete[..durable]).await;
+            let n = self
+                .disk
+                .remove_segments(complete[..durable].to_vec())
+                .await?;
             tracing::info!(
                 target = "sync_replica",
                 "disk manager pruned {n} archived segment(s)"
@@ -278,17 +263,17 @@ impl DiskManager {
     }
 
     /// Last-resort disk guard: drop the oldest retained beyond the hard cap.
-    async fn hard_cap(&self, remaining: Vec<SegmentName>) -> Vec<SegmentName> {
+    async fn hard_cap(&self, remaining: Vec<SegmentName>) -> Result<Vec<SegmentName>> {
         if remaining.len() <= self.budgets.hard_cap {
-            return remaining;
+            return Ok(remaining);
         }
         let cut = remaining.len() - self.budgets.hard_cap; // oldest, over the cap
-        let n = self.disk.remove_segments(&remaining[..cut]).await;
+        let n = self.disk.remove_segments(remaining[..cut].to_vec()).await?;
         tracing::warn!(
             target = "sync_replica",
             "disk manager hard-cap dropped {n} retained segment(s) — DR-tail sacrificed"
         );
-        remaining[cut..].to_vec()
+        Ok(remaining[cut..].to_vec())
     }
 
     /// Decide the ACK ceiling from the retained count against `self.budgets`. PIN at
@@ -327,12 +312,12 @@ mod tests {
     /// `segs`; `max_retained_bytes` sizes its budgets via `new` (seg size 16). The
     /// uploader is file-backed (a `store/` subdir), so fallback archival works without
     /// S3 — object bytes land under `<dir>/store/` and never collide with the segments
-    /// (`list_complete` scans `<dir>` non-recursively and skips the sub-directory).
+    /// (inventory startup skips the subdirectory).
     fn manager_with(dir: &std::path::Path, segs: &[u32], max_retained_bytes: u64) -> DiskManager {
         for n in segs {
             std::fs::write(dir.join(seg(*n).format()), vec![0u8; 16]).unwrap();
         }
-        let disk = DiskFs::new(dir.to_path_buf(), 16);
+        let disk = DiskFs::new(dir.to_path_buf(), 16).unwrap();
         let store = dir.join("store");
         let storage: DynStorage =
             Arc::new(crate::listener::test_support::CreateIfAbsentFs::new(store));
@@ -385,9 +370,9 @@ mod tests {
 
         // 1,2 (<= gate) + 3,4 (self-archived, contiguous) pruned; 5 kept. Backlog (1) is
         // well under the share (50) and freshly written, so fallback does not fire.
-        assert_eq!(dm.disk.list_complete().await.unwrap(), vec![seg(5)]);
+        assert_eq!(dm.disk.list_complete(), vec![seg(5)]);
         // markers removed with their segments; none linger.
-        assert!(dm.disk.list_archived().await.unwrap().is_empty());
+        assert!(dm.disk.list_archived().is_empty());
         // well under budget ⇒ no back-pressure.
         assert_eq!(ceiling, u64::MAX);
     }
@@ -406,11 +391,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            dm.disk.list_complete().await.unwrap(),
+            dm.disk.list_complete(),
             vec![seg(2), seg(3), seg(4), seg(5)]
         );
         // 3,4 kept, so their markers survive.
-        let markers = dm.disk.list_archived().await.unwrap();
+        let markers = dm.disk.list_archived();
         assert_eq!(markers.len(), 2);
         assert!(markers.contains(&seg(3)) && markers.contains(&seg(4)));
     }
@@ -429,10 +414,13 @@ mod tests {
             seg_no: 5,
         };
 
-        let remaining = dm.prune_durable(Some(newer_timeline_gate)).await.unwrap();
+        dm.prune_durable(Some(newer_timeline_gate)).await.unwrap();
 
-        assert_eq!(remaining.len(), 3, "a newer-timeline gate proves nothing");
-        assert_eq!(dm.disk.list_complete().await.unwrap().len(), 3);
+        assert_eq!(
+            dm.disk.list_complete().len(),
+            3,
+            "a newer-timeline gate proves nothing"
+        );
     }
 
     /// The other direction: a same-timeline gate must still prune, or retention grows
@@ -442,9 +430,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dm = manager_with(dir.path(), &[1, 2, 3], 4096);
 
-        let remaining = dm.prune_durable(Some(seg(2))).await.unwrap();
+        dm.prune_durable(Some(seg(2))).await.unwrap();
 
-        assert_eq!(remaining, vec![seg(3)], "1 and 2 are at/below the gate");
+        assert_eq!(
+            dm.disk.list_complete(),
+            vec![seg(3)],
+            "1 and 2 are at/below the gate"
+        );
     }
 
     /// The self-healing path, and the guard against the retention deadlock: with the
@@ -468,7 +460,7 @@ mod tests {
             .unwrap();
 
         assert!(
-            dm.disk.list_complete().await.unwrap().is_empty(),
+            dm.disk.list_complete().is_empty(),
             "backlog must be archived then pruned, not stranded"
         );
         assert_eq!(
@@ -482,7 +474,7 @@ mod tests {
     /// two genuinely differ under live ingest.
     ///
     /// The storage double finishes a new segment mid-upload, so it misses that pass's
-    /// candidate scan but is present for the prune after it, where (gate-less, no `.done`)
+    /// candidates but is present for the prune after it, where (gate-less, no `.done`)
     /// it pins `remaining` non-empty. The requested backlog is nonetheless fully archived.
     /// Keying retirement off `remaining` would re-arm here, and every re-armed sweep would
     /// meet another fresh segment — re-arming forever and leaving the listener a permanent
@@ -493,10 +485,10 @@ mod tests {
         for n in [1u32, 2] {
             std::fs::write(dir.path().join(seg(n).format()), vec![0u8; 16]).unwrap();
         }
-        let disk = DiskFs::new(dir.path().to_path_buf(), 16);
+        let disk = DiskFs::new(dir.path().to_path_buf(), 16).unwrap();
         let storage: DynStorage = Arc::new(
             crate::listener::test_support::CreateIfAbsentFs::new(dir.path().join("store"))
-                .spawning_segment(dir.path().to_path_buf(), &seg(9).format(), 16),
+                .spawning_segment(disk.clone(), seg(9)),
         );
         let dm = DiskManager::new(
             Arc::new(SharedState::default()),
@@ -508,7 +500,7 @@ mod tests {
         dm.sweep_inner(None, 0x7000, u64::MAX, true).await.unwrap();
 
         assert_eq!(
-            dm.disk.list_complete().await.unwrap(),
+            dm.disk.list_complete(),
             vec![seg(9)],
             "precondition: the segment that arrived mid-upload stays retained"
         );
@@ -563,7 +555,7 @@ mod tests {
         let ceiling = dm.sweep_inner(None, 0x7000, u64::MAX, true).await.unwrap();
 
         assert!(
-            dm.disk.list_complete().await.unwrap().is_empty(),
+            dm.disk.list_complete().is_empty(),
             "the armed sweep must archive the backlog and prune it"
         );
         assert!(
@@ -584,7 +576,7 @@ mod tests {
         for n in [1u32, 2] {
             std::fs::write(dir.path().join(seg(n).format()), vec![0u8; 16]).unwrap();
         }
-        let disk = DiskFs::new(dir.path().to_path_buf(), 16);
+        let disk = DiskFs::new(dir.path().to_path_buf(), 16).unwrap();
         let failing: DynStorage = Arc::new(crate::listener::test_support::PutIfAbsentFails::new(
             dir.path().join("store"),
         ));
@@ -608,7 +600,7 @@ mod tests {
         dm.sweep_inner(None, 0x7000, u64::MAX, true).await.unwrap();
 
         assert_eq!(
-            dm.disk.list_complete().await.unwrap(),
+            dm.disk.list_complete(),
             vec![seg(1), seg(2)],
             "nothing durable ⇒ nothing pruned"
         );
@@ -632,9 +624,9 @@ mod tests {
         let ceiling = dm.sweep_inner(None, 0x7000, u64::MAX, false).await.unwrap();
 
         // Local disk fully drained by the fallback → prune cycle …
-        assert!(dm.disk.list_complete().await.unwrap().is_empty());
+        assert!(dm.disk.list_complete().is_empty());
         // … and the `<seg>.done` markers went with their segments.
-        assert!(dm.disk.list_archived().await.unwrap().is_empty());
+        assert!(dm.disk.list_archived().is_empty());
         // nothing left ⇒ no back-pressure.
         assert_eq!(ceiling, u64::MAX);
     }
@@ -695,9 +687,8 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join(seg(5).format()), vec![0u8; 4]).unwrap();
         let found = DiskFs::new(dir.path().to_path_buf(), seg_size)
-            .list_complete()
-            .await
-            .unwrap();
+            .unwrap()
+            .list_complete();
         assert_eq!(found, vec![seg(3)]);
     }
 }
