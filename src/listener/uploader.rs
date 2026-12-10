@@ -130,19 +130,7 @@ impl Uploader {
         last_archived: Option<SegmentName>,
         max_segments: usize,
     ) -> ArchiveOutcome {
-        let retained = self.disk.list_complete();
-        let already = self.disk.list_archived();
-
-        // Candidates: complete segments the primary's archived gate does not already prove
-        // durable (or all of them when it has archived nothing) that we haven't archived
-        // ourselves, capped at `max_segments`. `retained` is sorted ascending, so the
-        // cap keeps the lowest (oldest) segments — the ones nearest the prune frontier.
-        let candidates = retained
-            .iter()
-            .copied()
-            .filter(|s| !last_archived.is_some_and(|g| s.timeline == g.timeline && *s <= g))
-            .filter(|s| !already.contains(s))
-            .take(max_segments);
+        let candidates = self.disk.archive_candidates(last_archived, max_segments);
 
         let mut uploaded = 0usize;
         let mut skipped = 0usize;

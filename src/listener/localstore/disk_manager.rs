@@ -165,11 +165,12 @@ impl DiskManager {
         requested: bool,
     ) -> Result<u64> {
         // 1. Prune what the primary (or a prior fallback) already made durable.
-        let remaining = self.prune_durable(last_archived).await?;
+        self.prune_durable(last_archived).await?;
 
-        // 2. Fallback archival on request or archiver stall.
+        // 2. Fallback archival: either a DR-tail push `requested` it (consumed by `sweep`),
+        // or the archiver looks stalled on its own.
         let mut drained = true;
-        let remaining = if requested || self.archiver_fallback_needed(&remaining).await? {
+        if requested || self.archiver_fallback_needed().await? {
             let outcome = self
                 .uploader
                 .archive_completed_segments(last_archived, FALLBACK_BATCH_MAX)
@@ -193,10 +194,8 @@ impl DiskManager {
                 );
             }
             self.persist_archived_gate().await;
-            self.prune_durable(last_archived).await?
-        } else {
-            remaining
-        };
+            self.prune_durable(last_archived).await?;
+        }
 
         // If the forced requested upload didn't drain its candidates, re-request it.
         // Re-request archive_backlog until fully drained state reached.
@@ -218,62 +217,42 @@ impl DiskManager {
         }
 
         // 4. Hard cap (last resort) + back-pressure on what truly remains.
-        let remaining = self.hard_cap(remaining).await?;
-        Ok(self.backpressure_ceiling(remaining.len(), frontier, current_ceiling))
+        self.hard_cap().await?;
+        Ok(self.backpressure_ceiling(self.disk.complete_count(), frontier, current_ceiling))
     }
 
-    /// Prune the contiguous run of retained segments already durable in S3 — those the
-    /// primary's archived `gate` proves, or self-archived (`<seg>.done`). `take_while`
-    /// stops at the first not-yet-durable segment so a `wal-fetch` chain keeps no hole;
-    /// each removal drops the segment's marker. Returns the still-retained tail.
-    async fn prune_durable(&self, gate: Option<SegmentName>) -> Result<Vec<SegmentName>> {
-        let complete = self.disk.list_complete();
-        let archived = self.disk.list_archived();
-        let durable = complete
-            .iter()
-            .copied()
-            .take_while(|s| {
-                gate.is_some_and(|g| s.timeline == g.timeline && *s <= g) || archived.contains(s)
-            })
-            .count();
-        if durable > 0 {
-            let n = self
-                .disk
-                .remove_segments(complete[..durable].to_vec())
-                .await?;
+    async fn prune_durable(&self, gate: Option<SegmentName>) -> Result<()> {
+        let durable = self.disk.durable_prefix(gate);
+        if !durable.is_empty() {
+            let n = self.disk.remove_segments(durable).await?;
             tracing::info!(
                 target = "sync_replica",
                 "disk manager pruned {n} archived segment(s)"
             );
         }
-        Ok(complete[durable..].to_vec())
+        Ok(())
     }
 
-    /// Whether the primary's archiver looks stalled: the un-archived `backlog` is too
-    /// large (>= the budget share) or its oldest segment has sat un-archived longer than
-    /// [`FALLBACK_MAX_AGE`]
-    async fn archiver_fallback_needed(&self, backlog: &[SegmentName]) -> Result<bool> {
-        let Some(oldest) = backlog.first() else {
+    async fn archiver_fallback_needed(&self) -> Result<bool> {
+        if self.disk.complete_count() >= self.budgets.fallback_share {
+            return Ok(true);
+        }
+        let Some(oldest) = self.disk.oldest_complete() else {
             return Ok(false);
         };
-        let oldest_age = self.disk.segment_age(oldest).await?;
-        let fallback_needed =
-            backlog.len() >= self.budgets.fallback_share || oldest_age >= FALLBACK_MAX_AGE;
-        Ok(fallback_needed)
+        Ok(self.disk.segment_age(&oldest).await? >= FALLBACK_MAX_AGE)
     }
 
-    /// Last-resort disk guard: drop the oldest retained beyond the hard cap.
-    async fn hard_cap(&self, remaining: Vec<SegmentName>) -> Result<Vec<SegmentName>> {
-        if remaining.len() <= self.budgets.hard_cap {
-            return Ok(remaining);
+    async fn hard_cap(&self) -> Result<()> {
+        let excess = self.disk.excess_segments(self.budgets.hard_cap);
+        if !excess.is_empty() {
+            let n = self.disk.remove_segments(excess).await?;
+            tracing::warn!(
+                target = "sync_replica",
+                "disk manager hard-cap dropped {n} retained segment(s); DR-tail sacrificed"
+            );
         }
-        let cut = remaining.len() - self.budgets.hard_cap; // oldest, over the cap
-        let n = self.disk.remove_segments(remaining[..cut].to_vec()).await?;
-        tracing::warn!(
-            target = "sync_replica",
-            "disk manager hard-cap dropped {n} retained segment(s) — DR-tail sacrificed"
-        );
-        Ok(remaining[cut..].to_vec())
+        Ok(())
     }
 
     /// Decide the ACK ceiling from the retained count against `self.budgets`. PIN at
@@ -545,9 +524,7 @@ mod tests {
         // Roomy budget (share 50) and 2 fresh segments ⇒ size and age both say "no".
         let dm = manager_with(dir.path(), &[1, 2], 1600);
         assert!(
-            !dm.archiver_fallback_needed(&[seg(1), seg(2)])
-                .await
-                .unwrap(),
+            !dm.archiver_fallback_needed().await.unwrap(),
             "precondition: the stall heuristic must NOT fire on its own"
         );
 
@@ -609,6 +586,31 @@ mod tests {
                 .archive_backlog_requested
                 .load(Ordering::Acquire),
             "not drained ⇒ the request is re-armed so a later sweep retries"
+        );
+    }
+
+    #[tokio::test]
+    async fn requested_backlog_drains_across_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let last = FALLBACK_BATCH_MAX as u32 + 1;
+        let segments: Vec<_> = (1..=last).collect();
+        let dm = manager_with(dir.path(), &segments, 4096);
+
+        dm.sweep_inner(None, 0x7000, u64::MAX, true).await.unwrap();
+        assert_eq!(dm.disk.list_complete(), vec![seg(last)]);
+        assert!(
+            dm.shared_state
+                .archive_backlog_requested
+                .swap(false, Ordering::AcqRel)
+        );
+
+        dm.sweep_inner(None, 0x7000, u64::MAX, true).await.unwrap();
+        assert!(dm.disk.list_complete().is_empty());
+        assert!(dm.disk.list_archived().is_empty());
+        assert!(
+            !dm.shared_state
+                .archive_backlog_requested
+                .load(Ordering::Acquire)
         );
     }
 

@@ -229,6 +229,45 @@ impl DiskFs {
         Some((timeline, resumed, run))
     }
 
+    pub(crate) fn durable_prefix(&self, gate: Option<SegmentName>) -> Vec<SegmentName> {
+        let inventory = self.inventory();
+        inventory
+            .complete
+            .iter()
+            .copied()
+            .take_while(|s| archived_by_primary(gate, *s) || inventory.archived.contains(s))
+            .collect()
+    }
+
+    pub(crate) fn archive_candidates(
+        &self,
+        gate: Option<SegmentName>,
+        limit: usize,
+    ) -> Vec<SegmentName> {
+        let inventory = self.inventory();
+        inventory
+            .complete
+            .iter()
+            .copied()
+            .filter(|s| !archived_by_primary(gate, *s) && !inventory.archived.contains(s))
+            .take(limit)
+            .collect()
+    }
+
+    pub(crate) fn complete_count(&self) -> usize {
+        self.inventory().complete.len()
+    }
+
+    pub(crate) fn oldest_complete(&self) -> Option<SegmentName> {
+        self.inventory().complete.first().copied()
+    }
+
+    pub(crate) fn excess_segments(&self, limit: usize) -> Vec<SegmentName> {
+        let inventory = self.inventory();
+        let excess = inventory.complete.len().saturating_sub(limit);
+        inventory.complete.iter().copied().take(excess).collect()
+    }
+
     pub(crate) async fn remove_segments(&self, segments: Vec<SegmentName>) -> Result<usize> {
         let disk = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -349,13 +388,19 @@ impl DiskFs {
             .unwrap_or(Duration::ZERO))
     }
 
+    #[cfg(test)]
     pub(crate) fn list_complete(&self) -> Vec<SegmentName> {
         self.inventory().complete.iter().copied().collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn list_archived(&self) -> HashSet<SegmentName> {
         self.inventory().archived.clone()
     }
+}
+
+fn archived_by_primary(gate: Option<SegmentName>, segment: SegmentName) -> bool {
+    gate.is_some_and(|g| segment.timeline == g.timeline && segment <= g)
 }
 
 fn remove_file(path: &Path) -> std::io::Result<bool> {
@@ -420,7 +465,7 @@ mod tests {
         writer.write(7 * SEG, &[2; 4]).unwrap();
         let (timeline, resumed, run) = disk.tail_run(0, gate, Some((seg(7), gate))).unwrap();
         assert_eq!((timeline, resumed, run.as_slice()), (2, 0, &[name][..]));
-        assert!(disk.list_complete().is_empty());
+        assert!(disk.archive_candidates(None, 1).is_empty());
 
         writer.write(gate, &[2; 12]).unwrap();
         let (mut file, _) = disk.open_reader(run[0], false).await.unwrap();
