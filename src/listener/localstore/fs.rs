@@ -19,7 +19,7 @@ pub(crate) struct TailPlan {
     pub timeline: u32,
     /// LSN recorded in `upload.mark` for this timeline, or 0.
     pub delivered_lsn: u64,
-    /// Consecutive local segments, up to and including the segment containing the end LSN.
+    /// Consecutive local segments, up to and including the segment holding WAL just before the end LSN.
     pub segments: Vec<SegmentName>,
 }
 
@@ -203,7 +203,7 @@ impl DiskFs {
     }
 
     /// Choose local WAL segments to upload to DR-tail through `to`.
-    /// If no local segment contains `to`, use the timeline from `delivered`
+    /// If no local segment holds WAL just before `to`, use the timeline from `delivered`
     /// (`upload.mark`). Return `None` if there is no mark either.
     pub(crate) fn plan_dr_tail(
         &self,
@@ -212,13 +212,15 @@ impl DiskFs {
         delivered: Option<(SegmentName, u64)>,
     ) -> Option<TailPlan> {
         let inventory = self.inventory();
-        let to_segment_start = to - to % self.seg_size;
+        // `to` is exclusive, so a segment boundary selects the segment ending there
+        let last_lsn = to.saturating_sub(1);
+        let last_segment_start = last_lsn - last_lsn % self.seg_size;
 
         // After a timeline switch, an old partial file can cover the same LSNs
         // as a segment on the new timeline. Prefer the newer timeline.
         let timeline = inventory
             .by_lsn
-            .range((to_segment_start, 0)..=(to_segment_start, u32::MAX))
+            .range((last_segment_start, 0)..=(last_segment_start, u32::MAX))
             .next_back()
             .map(|&(_, timeline)| timeline)
             .or_else(|| delivered.map(|(segment, _)| segment.timeline))?;
@@ -231,7 +233,7 @@ impl DiskFs {
         // It may have grown since the last upload.
         let first_lsn = from.max(delivered_lsn - delivered_lsn % self.seg_size);
         let first = SegmentName::from_lsn(timeline, first_lsn, self.seg_size);
-        let last = SegmentName::from_lsn(timeline, to_segment_start, self.seg_size);
+        let last = SegmentName::from_lsn(timeline, last_segment_start, self.seg_size);
         let segments = if first <= last {
             // Restore can fetch earlier pruned segments from the archive.
             // A gap in the uploaded tail would stop replay.
@@ -248,6 +250,45 @@ impl DiskFs {
             delivered_lsn,
             segments,
         })
+    }
+
+    pub(crate) fn durable_prefix(&self, gate: Option<SegmentName>) -> Vec<SegmentName> {
+        let inventory = self.inventory();
+        inventory
+            .complete
+            .iter()
+            .copied()
+            .take_while(|s| archived_by_primary(gate, *s) || inventory.archived.contains(s))
+            .collect()
+    }
+
+    pub(crate) fn archive_candidates(
+        &self,
+        gate: Option<SegmentName>,
+        limit: usize,
+    ) -> Vec<SegmentName> {
+        let inventory = self.inventory();
+        inventory
+            .complete
+            .iter()
+            .copied()
+            .filter(|s| !archived_by_primary(gate, *s) && !inventory.archived.contains(s))
+            .take(limit)
+            .collect()
+    }
+
+    pub(crate) fn complete_count(&self) -> usize {
+        self.inventory().complete.len()
+    }
+
+    pub(crate) fn oldest_complete(&self) -> Option<SegmentName> {
+        self.inventory().complete.first().copied()
+    }
+
+    pub(crate) fn excess_segments(&self, limit: usize) -> Vec<SegmentName> {
+        let inventory = self.inventory();
+        let excess = inventory.complete.len().saturating_sub(limit);
+        inventory.complete.iter().copied().take(excess).collect()
     }
 
     pub(crate) async fn remove_segments(&self, segments: Vec<SegmentName>) -> Result<usize> {
@@ -370,10 +411,12 @@ impl DiskFs {
             .unwrap_or(Duration::ZERO))
     }
 
+    #[cfg(test)]
     pub(crate) fn list_complete(&self) -> Vec<SegmentName> {
         self.inventory().complete.iter().copied().collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn list_archived(&self) -> HashSet<SegmentName> {
         self.inventory().archived.clone()
     }
@@ -391,6 +434,10 @@ fn gap_free_prefix(segments: impl Iterator<Item = SegmentName>, seg_size: u64) -
         run.push(segment);
     }
     run
+}
+
+fn archived_by_primary(gate: Option<SegmentName>, segment: SegmentName) -> bool {
+    gate.is_some_and(|g| segment.timeline == g.timeline && segment <= g)
 }
 
 fn remove_file(path: &Path) -> std::io::Result<bool> {
@@ -421,18 +468,17 @@ mod tests {
         }
         let disk = DiskFs::new(dir.path().to_path_buf(), SEG).unwrap();
         let cases = [
-            (0, 14, vec![seg(3)]),
-            (9, 14, vec![seg(10), seg(11)]),
-            (11, 14, vec![seg(11)]),
-            (13, 14, vec![seg(13), seg(14)]),
-            (14, 13, vec![]),
+            (0, 14 * SEG + 1, vec![seg(3)]),
+            (9, 14 * SEG + 1, vec![seg(10), seg(11)]),
+            (9, 12 * SEG, vec![seg(10), seg(11)]),
+            (11, 14 * SEG + 1, vec![seg(11)]),
+            (13, 14 * SEG, vec![seg(13)]),
+            (13, 14 * SEG + 1, vec![seg(13), seg(14)]),
+            (14, 13 * SEG + 1, vec![]),
         ];
         for (from, to, expected) in cases {
-            let plan = disk.plan_dr_tail(from * SEG, to * SEG, None).unwrap();
-            assert_eq!(
-                plan.segments, expected,
-                "from segment {from}, to segment {to}"
-            );
+            let plan = disk.plan_dr_tail(from * SEG, to, None).unwrap();
+            assert_eq!(plan.segments, expected, "from segment {from}, to {to:#x}");
         }
         let delivered = Some((seg(11), 11 * SEG + 4));
         assert_eq!(
@@ -476,7 +522,7 @@ mod tests {
                 segments: vec![name],
             }
         );
-        assert!(disk.list_complete().is_empty());
+        assert!(disk.archive_candidates(None, 1).is_empty());
 
         writer.write(gate, &[2; 12]).unwrap();
         let (mut file, _) = disk.open_reader(plan.segments[0], false).await.unwrap();

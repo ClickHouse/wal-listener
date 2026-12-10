@@ -18,6 +18,8 @@ pub(crate) struct SyncSegmentWriter {
     /// Highest WAL LSN received (write position). Reset to the restart LSN on a
     /// timeline switch / reconnect.
     received_lsn: u64,
+    /// End of last segment fsynced by rotation
+    rotated_lsn: u64,
     /// fsyncs while streaming (batch syncs and rotations) and their total time.
     /// Session-end finalizes are left out: no commit waits on them.
     pub(crate) fsyncs: u64,
@@ -42,6 +44,7 @@ impl SyncSegmentWriter {
             disk,
             current: None,
             received_lsn: start_lsn,
+            rotated_lsn: 0,
             fsyncs: 0,
             fsync_us: 0,
         })
@@ -130,6 +133,7 @@ impl SyncSegmentWriter {
         self.count_fsync(started);
         drop(file);
         self.disk.complete_partial(name)?;
+        self.rotated_lsn = name.start_lsn(self.seg_size) + self.seg_size;
         tracing::info!(
             target = "wal_receive",
             "segment {} complete, retained",
@@ -141,6 +145,8 @@ impl SyncSegmentWriter {
     /// fdatasync the open partial and raise the durable `frontier` to the synced
     /// write cursor.
     pub(crate) fn sync(&mut self, frontier: &AtomicU64) -> Result<u64> {
+        // Reconnect resumes from frontier, so a lagging one restreams complete segments
+        frontier.fetch_max(self.rotated_lsn, Ordering::Release);
         let Some(cur) = self.current.as_ref() else {
             return Ok(frontier.load(Ordering::Relaxed));
         };
@@ -155,6 +161,7 @@ impl SyncSegmentWriter {
     /// Finish the in-progress segment on a timeline switch / reconnect, fsync'd
     /// and retained on disk. Returns its start LSN (the resume point).
     pub(crate) fn finalize_partial(&mut self, frontier: &AtomicU64) -> Result<Option<u64>> {
+        frontier.fetch_max(self.rotated_lsn, Ordering::Release);
         let Some(cur) = self.current.take() else {
             return Ok(None);
         };
@@ -243,6 +250,7 @@ mod tests {
         w.write(0, &[0xAB; 16]).unwrap();
         w.sync(&frontier).unwrap();
         assert_eq!(w.fsyncs, 1, "the rotation fsyncs; the empty sync does not");
+        assert_eq!(frontier.load(Ordering::Relaxed), 16);
         w.write(16, &[0xAB; 4]).unwrap();
         w.sync(&frontier).unwrap();
         assert_eq!(w.fsyncs, 2);
@@ -291,6 +299,29 @@ mod tests {
         );
         let meta = std::fs::metadata(&partial).unwrap();
         assert_eq!(meta.len(), seg_size, "partial keeps the zero pad");
+    }
+
+    #[test]
+    fn finalize_after_rotation_raises_frontier_past_rotated_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = writer(dir.path(), 16);
+        w.write(0, &[0xAB; 16]).unwrap();
+        let frontier = AtomicU64::new(0);
+        assert_eq!(w.finalize_partial(&frontier).unwrap(), None);
+        assert_eq!(frontier.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn failed_rotation_leaves_frontier_behind_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = writer(dir.path(), 16);
+        w.write(0, &[0xAB; 4]).unwrap();
+        let name = w.current.as_ref().unwrap().name.format();
+        std::fs::remove_file(dir.path().join(format!("{name}.partial"))).unwrap();
+        assert!(w.write(4, &[0xAB; 12]).is_err());
+        let frontier = AtomicU64::new(0);
+        assert_eq!(w.finalize_partial(&frontier).unwrap(), None);
+        assert_eq!(frontier.load(Ordering::Relaxed), 0);
     }
 
     #[test]
