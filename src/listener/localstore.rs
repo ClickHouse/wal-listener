@@ -18,5 +18,5 @@ pub(crate) mod segment_writer;
 pub(crate) mod upload_mark;
 
 pub(crate) use disk_manager::DiskManager;
-pub(crate) use fs::DiskFs;
+pub(crate) use fs::{DiskFs, TailPlan};
 pub(crate) use segment_writer::SyncSegmentWriter;
