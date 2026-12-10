@@ -24,6 +24,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Result;
+use tokio::sync::Mutex;
 
 use super::DiskFs;
 use super::archive_mark;
@@ -77,6 +78,7 @@ pub(crate) struct DiskManager {
     /// Retained-segment thresholds, sized from the configured max-retained-bytes budget
     /// (resolved once at config init) and the segment size.
     budgets: RetainBudgets,
+    sweep_lock: Mutex<()>,
 }
 
 impl DiskManager {
@@ -98,6 +100,7 @@ impl DiskManager {
             shared_state,
             disk,
             uploader,
+            sweep_lock: Mutex::new(()),
             budgets: RetainBudgets {
                 budget,
                 release,
@@ -121,11 +124,18 @@ impl DiskManager {
     /// One retention pass, given the primary's `last_archived` gate and if it's handling
     /// forced requested archival.
     pub(crate) fn sweep(self: &Arc<Self>, last_archived: Option<SegmentName>, requested: bool) {
-        // Snapshot the volatile inputs at dispatch time; the work then runs detached.
-        let frontier = self.shared_state.fsyncd_lsn.load(Ordering::Acquire);
-        let current_ceiling = self.shared_state.ack_ceiling.load(Ordering::Acquire);
         let this = Arc::clone(self);
         tokio::spawn(async move {
+            let Ok(_guard) = this.sweep_lock.try_lock() else {
+                if requested {
+                    this.shared_state
+                        .archive_backlog_requested
+                        .store(true, Ordering::Release);
+                }
+                return;
+            };
+            let frontier = this.shared_state.fsyncd_lsn.load(Ordering::Acquire);
+            let current_ceiling = this.shared_state.ack_ceiling.load(Ordering::Acquire);
             match this
                 .sweep_inner(last_archived, frontier, current_ceiling, requested)
                 .await
