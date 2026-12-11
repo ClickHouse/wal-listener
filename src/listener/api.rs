@@ -10,9 +10,10 @@
 //!   ([`tls::control_tls_from_env`]).
 //! - [`routes`] — request routing, the `/v1/*` handlers, and their request types.
 //!
-//! **Security:** mTLS against a dedicated control CA, read once at startup; see the
-//! [`tls`] module docs. Fail-closed: with the control-TLS env unset the process
-//! refuses to start unless `WAL_LISTENER_CONTROL_INSECURE=1` asks for plain HTTP.
+//! **Security:** mTLS with the client pinned by a DNS SAN, checked after the
+//! handshake and before any HTTP; read once at startup. See the [`tls`] module docs.
+//! Fail-closed: with the control-TLS env unset the process refuses to start unless
+//! `WAL_LISTENER_CONTROL_INSECURE=1` asks for plain HTTP.
 
 mod routes;
 mod tls;
@@ -52,7 +53,7 @@ pub(crate) async fn serve_api(
     shared_state: Arc<SharedState>,
     uploader: Option<Arc<Uploader>>,
     prev_instance_stamp_frontier: u64,
-    tls: Option<Arc<rustls::ServerConfig>>,
+    tls: Option<Arc<tls::ControlTls>>,
 ) {
     // Only the port is configurable; the bind host is fixed at 0.0.0.0.
     let port = std::env::var("WAL_LISTENER_CONTROL_PORT")
@@ -93,17 +94,24 @@ pub(crate) async fn serve_api(
 async fn serve(
     listener: TcpListener,
     state: Arc<ApiState>,
-    tls: Option<Arc<rustls::ServerConfig>>,
+    tls: Option<Arc<tls::ControlTls>>,
 ) -> Result<()> {
-    let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
+    let acceptor = tls.map(|t| (tokio_rustls::TlsAcceptor::from(t.config.clone()), t));
     loop {
-        let (tcp, _peer) = listener.accept().await?;
+        let (tcp, peer) = listener.accept().await?;
         let state = state.clone();
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
             match acceptor {
-                Some(acc) => match acc.accept(tcp).await {
-                    Ok(stream) => serve_conn(TokioIo::new(stream), state).await,
+                Some((acc, tls)) => match acc.accept(tcp).await {
+                    // The client-name pin, before any HTTP is read.
+                    Ok(stream) if tls.peer_allowed(stream.get_ref().1) => {
+                        serve_conn(TokioIo::new(stream), state).await
+                    }
+                    Ok(_) => tracing::warn!(
+                        target = "sync_replica_api",
+                        "control client {peer} refused: its cert lacks the pinned DNS SAN"
+                    ),
                     // A failed handshake (no/!valid client cert) is a normal
                     // probe; log at debug and drop the connection.
                     Err(e) => tracing::debug!(target = "sync_replica_api", "tls handshake: {e}"),

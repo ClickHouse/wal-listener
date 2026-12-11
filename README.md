@@ -81,13 +81,15 @@ environment — there are no positional arguments. Run these steps:
   ```
 - **Secure the control API, set the retention budget, log level and admin API.** The control
   API always listens on `WAL_LISTENER_CONTROL_PORT` (default 8444) and requires mTLS: without
-  `WAL_LISTENER_CONTROL_TLS_CERT` / `_TLS_KEY` / `_CLIENT_CA` the listener
+  `WAL_LISTENER_CONTROL_TLS_CERT` / `_TLS_KEY` / `_CLIENT_CA` / `_CLIENT_NAME` the listener
   exits at startup, as it does on any control TLS error. `WAL_LISTENER_CONTROL_INSECURE=1`
   serves plain, unauthenticated HTTP instead, for local testing only:
   ```sh
   export WAL_LISTENER_CONTROL_PORT=8444
   export WAL_LISTENER_CONTROL_TLS_CERT=/etc/walg/tls/control.crt WAL_LISTENER_CONTROL_TLS_KEY=/etc/walg/tls/control.key
-  export WAL_LISTENER_CONTROL_CLIENT_CA=/etc/walg/tls/client-ca.crt   # dedicated control CA
+  export WAL_LISTENER_CONTROL_CLIENT_CA=/etc/walg/tls/client-ca.crt
+  # DNS SAN the control plane's client cert must carry (required with mTLS):
+  export WAL_LISTENER_CONTROL_CLIENT_NAME=<listener-ubid>.control.wal-listener.ubicloud.internal
   export WAL_LISTENER_MAX_RETAINED_BYTES=$((10 * 1024 * 1024 * 1024))
   export WAL_LISTENER_TCP_USER_TIMEOUT_SECS=15   # a silent primary ends the stream after this
   export WAL_LISTENER_STAMP_DELAY_SECS=30        # stamp this long after the stream ends
@@ -135,11 +137,16 @@ verify-full, without it verify-ca, and it logs the mode and trust root it chose.
 ## Control API
 
 Port `WAL_LISTENER_CONTROL_PORT` (default 8444), mTLS. The client cert must chain to
-`WAL_LISTENER_CONTROL_CLIENT_CA` and carry the clientAuth EKU.
+`WAL_LISTENER_CONTROL_CLIENT_CA`, carry the clientAuth EKU, and carry a DNS SAN matching
+`WAL_LISTENER_CONTROL_CLIENT_NAME`.
 
-- **Identity = the CA.** `WAL_LISTENER_CONTROL_CLIENT_CA` must be a dedicated
-  per-listener control CA that only the control plane holds; any cert it issues is the
-  control plane, whatever its CN. Do not point it at a CA that signs anything else.
+- **Identity = a DNS SAN pin over the resource client CA.** The client CA is the
+  resource's client CA, which also signs replication and customer client certs, so
+  chaining to it is not enough. Right after the handshake, before any HTTP, the listener
+  checks the client cert's DNS SANs against `WAL_LISTENER_CONTROL_CLIENT_NAME` (e.g.
+  `<listener-ubid>.control.wal-listener.ubicloud.internal`) and closes the connection on a
+  mismatch. The Subject CN is never consulted. `WAL_LISTENER_CONTROL_CLIENT_NAME` is
+  required whenever control mTLS is on; a missing or non-DNS value stops startup.
 - **`WAL_LISTENER_CONTROL_CLIENT_CN` is deprecated and ignored.** If it is still set, the
   listener logs that once and starts normally.
 - **Rotation = pod restart.** The cert, key and client CA are read once at startup. To

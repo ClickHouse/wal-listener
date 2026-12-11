@@ -384,7 +384,7 @@ class Control:
 @pytest.fixture
 def control(stack):
     """The receiver's control API over mTLS — every test that touches it uses the
-    `wal-listener-cp` client cert (issued by the dedicated control CA)."""
+    `cp` client cert (carrying the pinned DNS SAN)."""
     out = CERT_DIR / "out"
     session = requests.Session()
     session.mount(
@@ -405,8 +405,8 @@ def admin(stack):
 @pytest.fixture
 def mtls_control(stack):
     """Factory for control-API clients presenting a chosen identity, for the mTLS
-    negatives. `mtls_control("cp")` is the control CA's cert (accepted); `mtls_control("repl")`
-    is a clientAuth cert from another CA; `mtls_control(None)` presents no client cert."""
+    negatives. `mtls_control("cp")` carries the pinned SAN (accepted); `mtls_control("repl")`
+    is a same-CA clientAuth cert without it; `mtls_control(None)` presents no client cert."""
     out = CERT_DIR / "out"
 
     def make(cert_stem):

@@ -7,3 +7,13 @@ extendedKeyUsage = clientAuth
 # Python 3.13+ rejects a cert that doesn't name the key that signed it.
 subjectKeyIdentifier = hash
 authorityKeyIdentifier = keyid:always
+
+# The control plane's client cert for the receiver's control API: same CA as repl, so
+# the DNS SAN (WAL_LISTENER_CONTROL_CLIENT_NAME) is what identifies it.
+[v3_control_client]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = clientAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+subjectAltName = DNS:e2e.control.wal-listener.ubicloud.internal

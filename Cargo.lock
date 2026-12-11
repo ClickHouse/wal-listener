@@ -2518,6 +2518,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "signal-hook",

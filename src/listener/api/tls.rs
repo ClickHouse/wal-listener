@@ -6,10 +6,13 @@
 //! server cert and require + verify the client against the client CA
 //! (`WebPkiClientVerifier`: CA chain, validity, clientAuth EKU).
 //!
-//! **Identity = the CA.** The client CA is a dedicated per-listener control CA that
-//! only the control plane holds, so a cert chaining to it *is* the control plane;
-//! there is no extra Subject-CN pin. `WAL_LISTENER_CONTROL_CLIENT_CN` is deprecated
-//! and ignored (logged once) so an operator still rendering it keeps starting.
+//! **Identity = a DNS SAN.** The client CA is the resource client CA, which also signs
+//! other client certs (replication, customer), so chaining to it is not enough. After
+//! the handshake and before any HTTP, [`ControlTls::peer_allowed`] requires the client
+//! cert to carry a DNS SAN matching `WAL_LISTENER_CONTROL_CLIENT_NAME` (checked by
+//! webpki, the same SAN matching rustls applies to server names). The Subject CN is
+//! never consulted: `WAL_LISTENER_CONTROL_CLIENT_CN` is deprecated and ignored (logged
+//! once) so an operator still rendering it keeps starting.
 //!
 //! **Rotation = restart.** The files are read once at startup. The control plane
 //! rotates them by rewriting the K8s Secret and rolling the pod.
@@ -21,6 +24,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use rustls::pki_types::ServerName;
 use rustls::pki_types::pem::{self, PemObject};
 
 /// The env var that opts into serving the control API in the clear.
@@ -29,8 +33,41 @@ const INSECURE_ENV: &str = "WAL_LISTENER_CONTROL_INSECURE";
 /// The deprecated client-CN pin, ignored when set.
 const DEPRECATED_CN_ENV: &str = "WAL_LISTENER_CONTROL_CLIENT_CN";
 
+/// The DNS name the control plane's client cert must carry as a SAN.
+const CLIENT_NAME_ENV: &str = "WAL_LISTENER_CONTROL_CLIENT_NAME";
+
+/// The control API's mTLS: the rustls config (CA chain + clientAuth EKU + mandatory
+/// client cert) and the DNS SAN the client cert must also carry.
+#[derive(Debug)]
+pub(crate) struct ControlTls {
+    pub(crate) config: Arc<rustls::ServerConfig>,
+    client_name: ServerName<'static>,
+}
+
+impl ControlTls {
+    /// Whether the completed handshake's client cert carries the pinned DNS SAN. No
+    /// peer cert (impossible with mandatory client auth and resumption off) fails.
+    pub(crate) fn peer_allowed(&self, conn: &rustls::ServerConnection) -> bool {
+        let Some(der) = conn.peer_certificates().and_then(|c| c.first()) else {
+            return false;
+        };
+        webpki::EndEntityCert::try_from(der)
+            .and_then(|cert| cert.verify_is_valid_for_subject_name(&self.client_name))
+            .is_ok()
+    }
+}
+
+/// Parse the pinned client name; it must be a DNS name (IP SANs are not identities).
+fn client_name(raw: &str) -> Result<ServerName<'static>> {
+    match ServerName::try_from(raw.to_string()) {
+        Ok(name @ ServerName::DnsName(_)) => Ok(name),
+        _ => bail!("{CLIENT_NAME_ENV}={raw:?} is not a valid DNS name"),
+    }
+}
+
 /// Build the mTLS server config: present `cert`/`key`, and require + verify the
-/// client against the CA chain in `client_ca` (clientAuth, no name check).
+/// client against the CA chain in `client_ca` (clientAuth). The client's name is
+/// checked after the handshake ([`ControlTls::peer_allowed`]).
 fn build_server_config(
     cert_path: &str,
     key_path: &str,
@@ -59,8 +96,9 @@ fn build_server_config(
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)
         .map_err(|e| anyhow::anyhow!("control server cert/key: {e}"))?;
-    // No session resumption: every connection presents and verifies a client cert.
-    // The control API sees a handful of connections, so a full handshake costs nothing.
+    // No session resumption: every connection presents and verifies a client cert, so
+    // there is always a peer cert for the SAN pin. The control API sees a handful of
+    // connections, so a full handshake costs nothing.
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     config.send_tls13_tickets = 0;
     Ok(config)
@@ -109,23 +147,21 @@ fn load_pem_roots(path: &Path, roots: &mut rustls::RootCertStore) -> Result<()> 
 }
 
 /// Resolve the control-API TLS config from the environment; see [`control_tls_from`].
-pub(crate) fn control_tls_from_env() -> Result<Option<Arc<rustls::ServerConfig>>> {
+pub(crate) fn control_tls_from_env() -> Result<Option<Arc<ControlTls>>> {
     control_tls_from(|var| std::env::var(var).ok())
 }
 
 /// Resolve the control-API TLS config, fail-closed. All three control-TLS path
-/// vars set → mTLS (`Some`). None set → an error, unless
+/// vars set → mTLS (`Some`), which also requires a valid `WAL_LISTENER_CONTROL_CLIENT_NAME`. None set → an error, unless
 /// `WAL_LISTENER_CONTROL_INSECURE=1`, which serves plain HTTP (`None`) with a
 /// warning. A partial set is a misconfiguration we refuse rather than silently
 /// serve in the clear. The caller treats any error as fatal at startup.
-fn control_tls_from(
-    get: impl Fn(&str) -> Option<String>,
-) -> Result<Option<Arc<rustls::ServerConfig>>> {
+fn control_tls_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Arc<ControlTls>>> {
     let present = |var| get(var).filter(|s: &String| !s.is_empty());
     if present(DEPRECATED_CN_ENV).is_some() {
         tracing::info!(
             target = "sync_replica_api",
-            "{DEPRECATED_CN_ENV} is deprecated and ignored: the dedicated client CA is the identity check"
+            "{DEPRECATED_CN_ENV} is deprecated and ignored: the client cert's DNS SAN ({CLIENT_NAME_ENV}) is the identity check"
         );
     }
     let cert = present("WAL_LISTENER_CONTROL_TLS_CERT");
@@ -145,7 +181,18 @@ fn control_tls_from(
                  _CLIENT_CA, or {INSECURE_ENV}=1 to serve plain HTTP (local/tests only)"
             )
         }
-        (Some(c), Some(k), Some(a)) => Ok(Some(Arc::new(build_server_config(&c, &k, &a)?))),
+        (Some(c), Some(k), Some(a)) => {
+            let name = present(CLIENT_NAME_ENV).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "control-API mTLS requires {CLIENT_NAME_ENV} (the DNS SAN the control \
+                     plane's client cert must carry)"
+                )
+            })?;
+            Ok(Some(Arc::new(ControlTls {
+                client_name: client_name(&name)?,
+                config: Arc::new(build_server_config(&c, &k, &a)?),
+            })))
+        }
         _ => bail!(
             "control-API mTLS needs all of WAL_LISTENER_CONTROL_TLS_CERT / _TLS_KEY / _CLIENT_CA"
         ),
@@ -186,28 +233,34 @@ mod tests {
         (cert, key)
     }
 
-    /// Leaf signed by `ca`, carrying the given EKU (e.g. clientAuth) and `cn` as
-    /// its Subject Common Name.
+    /// The pinned control-plane client name the tests serve with.
+    const CP_NAME: &str = "abc123.control.wal-listener.ubicloud.internal";
+
+    /// Leaf signed by `ca`, carrying the given EKU (e.g. clientAuth), `cn` as its
+    /// Subject Common Name, and exactly `sans` as DNS SANs (none → a CN-only cert).
     fn gen_leaf(
-        ca: &rcgen::Certificate,
-        ca_key: &rcgen::KeyPair,
+        ca: &(rcgen::Certificate, rcgen::KeyPair),
         cn: &str,
+        sans: &[&str],
         eku: rcgen::ExtendedKeyUsagePurpose,
     ) -> (rcgen::Certificate, rcgen::KeyPair) {
-        let mut p = rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
+        let mut p =
+            rcgen::CertificateParams::new(sans.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .unwrap();
         p.distinguished_name.push(rcgen::DnType::CommonName, cn);
         p.extended_key_usages = vec![eku];
         let key = rcgen::KeyPair::generate().unwrap();
-        let cert = p.signed_by(&key, ca, ca_key).unwrap();
+        let cert = p.signed_by(&key, &ca.0, &ca.1).unwrap();
         (cert, key)
     }
 
-    /// A clientAuth leaf for `cn` under `ca`.
+    /// A clientAuth leaf under `ca` with the given CN and DNS SANs.
     fn client_leaf(
         ca: &(rcgen::Certificate, rcgen::KeyPair),
         cn: &str,
+        sans: &[&str],
     ) -> (rcgen::Certificate, rcgen::KeyPair) {
-        gen_leaf(&ca.0, &ca.1, cn, rcgen::ExtendedKeyUsagePurpose::ClientAuth)
+        gen_leaf(ca, cn, sans, rcgen::ExtendedKeyUsagePurpose::ClientAuth)
     }
 
     /// Client-side verifier that accepts any server cert. The tests drive the
@@ -318,8 +371,12 @@ mod tests {
         (ok, server_cert)
     }
 
-    /// Serve the control API on an ephemeral port with `cfg`.
+    /// Serve the control API on an ephemeral port with `cfg`, pinned to [`CP_NAME`].
     async fn spawn_server(cfg: rustls::ServerConfig) -> std::net::SocketAddr {
+        let tls = ControlTls {
+            config: Arc::new(cfg),
+            client_name: client_name(CP_NAME).unwrap(),
+        };
         let shared_state = Arc::new(SharedState::default());
         shared_state.fsyncd_lsn.store(0x4FE2000, Ordering::Release); // 0/4FE2000
         let state = Arc::new(ApiState {
@@ -329,7 +386,7 @@ mod tests {
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, state, Some(Arc::new(cfg))));
+        tokio::spawn(serve(listener, state, Some(Arc::new(tls))));
         addr
     }
 
@@ -423,6 +480,52 @@ mod tests {
         assert!(partial.to_string().contains("needs all of"), "{partial}");
     }
 
+    /// The env for a full mTLS set over freshly generated files; `extra` adds/overrides.
+    fn mtls_env(
+        extra: &[(&'static str, &'static str)],
+    ) -> (
+        Vec<tempfile::NamedTempFile>,
+        impl Fn(&str) -> Option<String> + use<>,
+    ) {
+        let ca = gen_ca();
+        let server = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let files = vec![
+            write_tmp(&server.cert.pem()),
+            write_tmp(&server.key_pair.serialize_pem()),
+            write_tmp(&ca.0.pem()),
+        ];
+        let mut map: std::collections::HashMap<String, String> = [
+            "WAL_LISTENER_CONTROL_TLS_CERT",
+            "WAL_LISTENER_CONTROL_TLS_KEY",
+            "WAL_LISTENER_CONTROL_CLIENT_CA",
+        ]
+        .iter()
+        .zip(&files)
+        .map(|(k, f)| (k.to_string(), path_str(f.path()).to_string()))
+        .collect();
+        for (k, v) in extra {
+            map.insert(k.to_string(), v.to_string());
+        }
+        (files, move |var: &str| map.get(var).cloned())
+    }
+
+    /// mTLS without the pinned client name (or with one that is not a DNS name) is
+    /// a startup error.
+    #[test]
+    fn mtls_requires_a_valid_client_name() {
+        let (_files, env) = mtls_env(&[]);
+        let err = control_tls_from(env).expect_err("no client name");
+        assert!(err.to_string().contains(CLIENT_NAME_ENV), "{err}");
+
+        for bad in ["not a name", "10.0.0.5"] {
+            let (_files, env) = mtls_env(&[(CLIENT_NAME_ENV, bad)]);
+            assert!(control_tls_from(env).is_err(), "{bad:?} must be refused");
+        }
+
+        let (_files, env) = mtls_env(&[(CLIENT_NAME_ENV, CP_NAME)]);
+        assert!(control_tls_from(env).unwrap().is_some());
+    }
+
     /// The deprecated CN env neither breaks startup nor changes the outcome.
     #[test]
     fn a_leftover_client_cn_is_ignored() {
@@ -434,43 +537,21 @@ mod tests {
         .expect("a leftover CN does not break startup");
         assert!(plain.is_none());
 
-        let ca = gen_ca();
-        let server = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let ca_f = write_tmp(&ca.0.pem());
-        let crt_f = write_tmp(&server.cert.pem());
-        let key_f = write_tmp(&server.key_pair.serialize_pem());
-        let paths = [
-            (
-                "WAL_LISTENER_CONTROL_TLS_CERT",
-                path_str(crt_f.path()).to_string(),
-            ),
-            (
-                "WAL_LISTENER_CONTROL_TLS_KEY",
-                path_str(key_f.path()).to_string(),
-            ),
-            (
-                "WAL_LISTENER_CONTROL_CLIENT_CA",
-                path_str(ca_f.path()).to_string(),
-            ),
-            ("WAL_LISTENER_CONTROL_CLIENT_CN", "cp-client".to_string()),
-        ];
-        let tls = control_tls_from(|var: &str| {
-            paths
-                .iter()
-                .find(|(k, _)| *k == var)
-                .map(|(_, v)| v.clone())
-        })
-        .unwrap();
-        assert!(tls.is_some(), "mTLS with a leftover CN");
+        let (_files, env) =
+            mtls_env(&[(CLIENT_NAME_ENV, CP_NAME), (DEPRECATED_CN_ENV, "cp-client")]);
+        assert!(
+            control_tls_from(env).unwrap().is_some(),
+            "mTLS with a leftover CN"
+        );
     }
 
-    /// Full mTLS handshake: any clientAuth cert issued by the dedicated control CA
-    /// is served `/v1/status`, whatever its CN. A cert from another CA (even with
-    /// the same CN), a cert from the right CA without the clientAuth EKU, and a
-    /// client presenting no cert are all rejected. Uses the crate's own
-    /// tokio-rustls client primitives (reqwest lacks client-cert support here).
+    /// Full mTLS handshake: a clientAuth cert from the client CA carrying the pinned
+    /// DNS SAN is served `/v1/status`. Refused: the same CA with a wrong SAN or a
+    /// CN-only cert (the CN equal to the pinned name), another CA with the right SAN,
+    /// the right CA + SAN without the clientAuth EKU, and no client cert. Uses the
+    /// crate's own tokio-rustls client primitives (reqwest lacks client-cert support).
     #[tokio::test]
-    async fn mtls_requires_a_client_cert_from_the_control_ca() {
+    async fn mtls_pins_the_client_by_dns_san() {
         let ca = gen_ca();
         let server = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
 
@@ -485,8 +566,8 @@ mod tests {
         .unwrap();
         let addr = spawn_server(cfg).await;
 
-        // (1) A cert from the control CA → 200 + the durable frontier.
-        let good = client_leaf(&ca, "cp-client");
+        // (1) Right CA + right SAN → 200 + the durable frontier.
+        let good = client_leaf(&ca, "cp", &[CP_NAME]);
         let connector = tokio_rustls::TlsConnector::from(client_config(Some(&good)));
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
@@ -503,39 +584,60 @@ mod tests {
             "expected frontier, got:\n{resp}"
         );
 
-        // (2) Same CA, any other CN → accepted: the CA is the identity.
-        let other_cn = client_leaf(&ca, "anything-else");
-        assert!(
-            fetch_status(addr, client_config(Some(&other_cn))).await.0,
-            "the CN is not checked"
-        );
+        let refused = [
+            // Same CA (it also signs replication/customer certs), wrong SAN.
+            ("a wrong SAN", client_leaf(&ca, "repl", &["repl.example"])),
+            // CN equal to the pinned name but no SAN: the CN is never consulted.
+            ("a CN-only cert", client_leaf(&ca, CP_NAME, &[])),
+            // Right SAN, another CA: the chain check.
+            ("another CA", client_leaf(&gen_ca(), "cp", &[CP_NAME])),
+            // Right CA + SAN but serverAuth only: the EKU check.
+            (
+                "no clientAuth EKU",
+                gen_leaf(
+                    &ca,
+                    "cp",
+                    &[CP_NAME],
+                    rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+                ),
+            ),
+        ];
+        for (why, identity) in &refused {
+            assert!(
+                !fetch_status(addr, client_config(Some(identity))).await.0,
+                "server must refuse a client cert with {why}"
+            );
+        }
 
-        // (3) Another CA, same CN → rejected by the chain check.
-        let rogue_ca = gen_ca();
-        let rogue = client_leaf(&rogue_ca, "cp-client");
-        assert!(
-            !fetch_status(addr, client_config(Some(&rogue))).await.0,
-            "server must reject a client cert from another CA"
-        );
-
-        // (4) The control CA, but a serverAuth-only cert → rejected by the EKU check.
-        let server_only = gen_leaf(
-            &ca.0,
-            &ca.1,
-            "cp-client",
-            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
-        );
-        assert!(
-            !fetch_status(addr, client_config(Some(&server_only)))
-                .await
-                .0,
-            "server must reject a cert without the clientAuth EKU"
-        );
-
-        // (5) No client cert → rejected.
+        // No client cert → refused.
         assert!(
             !fetch_status(addr, client_config(None)).await.0,
-            "server must reject a client with no cert"
+            "server must refuse a client with no cert"
         );
+    }
+
+    /// The SAN pin itself: no peer cert (what a resumed session would have) fails, as
+    /// do a wrong SAN and a CN-only cert.
+    #[test]
+    fn peer_allowed_needs_a_peer_cert_with_the_pinned_san() {
+        let ca = gen_ca();
+        let server = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let ca_f = write_tmp(&ca.0.pem());
+        let srv_crt = write_tmp(&server.cert.pem());
+        let srv_key = write_tmp(&server.key_pair.serialize_pem());
+        let cfg = build_server_config(
+            path_str(srv_crt.path()),
+            path_str(srv_key.path()),
+            path_str(ca_f.path()),
+        )
+        .unwrap();
+        assert_eq!(cfg.send_tls13_tickets, 0, "no resumption tickets");
+        let tls = ControlTls {
+            config: Arc::new(cfg),
+            client_name: client_name(CP_NAME).unwrap(),
+        };
+        let fresh = rustls::ServerConnection::new(tls.config.clone()).unwrap();
+        assert!(fresh.peer_certificates().is_none());
+        assert!(!tls.peer_allowed(&fresh), "no peer cert must be refused");
     }
 }

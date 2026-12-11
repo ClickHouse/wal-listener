@@ -1,8 +1,8 @@
-"""Control-API mTLS negatives — the receiver must refuse any client whose cert does not
-chain to its dedicated control CA (which signs only the control plane's `cp` cert). The
-chain + clientAuth checks run in the TLS verifier, so a rejected client surfaces to
-requests as a connection/SSL error, not an HTTP response. The positive case guards
-against a false pass (API simply unreachable)."""
+"""Control-API mTLS negatives — the receiver must refuse any client whose cert lacks the
+pinned DNS SAN (`WAL_LISTENER_CONTROL_CLIENT_NAME`), even one from the trusted CA. The
+chain + clientAuth checks run in the TLS handshake and the SAN pin right after it, before
+any HTTP, so a rejected client surfaces to requests as a connection/SSL error, not an
+HTTP response. The positive case guards against a false pass (API simply unreachable)."""
 
 from __future__ import annotations
 
@@ -10,9 +10,9 @@ import pytest
 import requests
 
 
-def test_control_rejects_a_client_cert_from_another_ca(mtls_control):
-    """A valid clientAuth cert from another CA (repl, signed by the replication root
-    CA) is refused: only the dedicated control CA identifies the control plane."""
+def test_control_rejects_a_trusted_cert_without_the_pinned_san(mtls_control):
+    """A valid clientAuth cert from the same CA (repl, no matching DNS SAN) is refused:
+    CA trust alone is not enough; the pinned SAN identifies the control plane."""
     wrong = mtls_control("repl")
     with pytest.raises(requests.exceptions.RequestException):
         wrong.get("/v1/status")
@@ -25,8 +25,8 @@ def test_control_rejects_missing_client_cert(mtls_control):
         anon.get("/v1/status")
 
 
-def test_control_accepts_the_control_ca_cert(mtls_control):
-    """Positive control: the control plane's cert from the control CA is accepted."""
+def test_control_accepts_the_pinned_san(mtls_control):
+    """Positive control: the control plane's cert, carrying the pinned SAN, is accepted."""
     ok = mtls_control("cp")
     r = ok.get("/v1/status")
     assert r.status_code == 200

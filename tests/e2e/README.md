@@ -44,7 +44,7 @@ can't leak into another file. First run is slow — it compiles the receiver + `
 - **`test_component_down.py`** — standby paused → sole-acker flip + credit-back; receiver SIGKILL → rejoins from its slot.
 - **`test_upload_tail.py`** — standby-behind: `POST /v1/upload` pushes the retained tail to `<prefix>/dr-tail/`.
 - **`test_archive.py`** — S3 down → back-pressure (ACK pinned, then released); primary archiver stalled → receiver fallback-archives.
-- **`test_security.py`** — control-API mTLS: a cert from another CA and a missing cert refused; the control CA's `wal-listener-cp` accepted.
+- **`test_security.py`** — control-API mTLS: a same-CA cert without the pinned DNS SAN (`repl`) and a missing cert refused; `cp`, which carries the SAN, accepted.
 - **`test_failover.py`** — failover → RPO=0 (own fresh stack): stop primary, promote standby, `/v1/connect` retarget, receiver resumes on the new timeline.
 - **`test_no_primary.py`** — primary down: the receiver restarts, binds :8444, recovers its frontier from its own retained segments, and still delivers DR-tail; cold start advertises `0/0`.
 - **`test_archive_request.py`** — a DR-tail push also copies the stranded backlog into the main archive.
