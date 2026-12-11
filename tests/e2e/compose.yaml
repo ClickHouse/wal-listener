@@ -120,8 +120,8 @@ services:
       - -c
       - |
         set -e
-        cp /seed/repl.crt    /etc/walg/tls/client.crt
-        cp /seed/repl.key    /etc/walg/tls/client.key
+        cp /seed/repl.crt    /etc/walg/tls/pgssl-client.crt
+        cp /seed/repl.key    /etc/walg/tls/pgssl-client.key
         cp /seed/ca.crt      /etc/walg/tls/server-ca.crt
         cp /seed/ca.crt      /etc/walg/tls/ca.crt
         cp /seed/control.crt /etc/walg/tls/control.crt
@@ -143,6 +143,13 @@ services:
       # Primary connection over mTLS.
       WAL_LISTENER_PRIMARY_HOST: primary
       WAL_LISTENER_PRIMARY_USER: repl
+      # The client cert/key come in through the env (the pgssl-* names); the root CA is
+      # left unset so the entrypoint's default (/etc/walg/tls/server-ca.crt) is covered.
+      PGSSLCERT: /etc/walg/tls/pgssl-client.crt
+      PGSSLKEY: /etc/walg/tls/pgssl-client.key
+      # Accepted and logged only (not enforced yet).
+      WAL_LISTENER_PGSSL_SUBJECT_NAME: primary
+      WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME: wal-listener-cp
       WAL_LISTENER_SLOT_NAME: receiver
       # Control API mTLS (default): serve the control cert and require a client cert.
       WAL_LISTENER_CONTROL_PORT: "8444"

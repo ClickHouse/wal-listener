@@ -61,6 +61,21 @@ environment — there are no positional arguments. Run these steps:
   export PGSSLMODE=verify-ca PGSSLROOTCERT=/etc/walg/tls/server-ca.crt
   export PGSSLCERT=/etc/walg/tls/client.crt PGSSLKEY=/etc/walg/tls/client.key
   ```
+  In the container, the entrypoint takes `PGSSLCERT` / `PGSSLKEY` / `PGSSLROOTCERT` from the
+  environment when they are set, and otherwise uses the mounted-Secret defaults:
+
+  | Env var | Default |
+  |---|---|
+  | `PGSSLCERT` | `/etc/walg/tls/client.crt` |
+  | `PGSSLKEY` | `/etc/walg/tls/client.key` |
+  | `PGSSLROOTCERT` | `/etc/walg/tls/server-ca.crt` |
+
+  It always sets `PGSSLMODE=verify-ca`, and exits if any of the three files is unreadable.
+- **Subject-name parameters (optional, not enforced yet).** `WAL_LISTENER_PGSSL_SUBJECT_NAME`
+  (the name the primary's server cert is to carry) and
+  `WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME` (the name the control plane's client cert is to
+  carry) are accepted and logged at startup, as `…=<value> (not enforced yet)` or `… unset`.
+  Nothing checks them yet; any value, or none, is fine.
 - **Configure the slot + local partials dir** (the receiver joins the quorum as
   `WAL_LISTENER_APPLICATION_NAME` — optional, defaults to the slot — which must appear in
   `synchronous_standby_names`):
