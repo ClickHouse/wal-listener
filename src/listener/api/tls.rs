@@ -58,10 +58,10 @@ impl ControlTls {
 }
 
 /// Parse the pinned client name; it must be a DNS name (IP SANs are not identities).
-fn client_name(raw: &str) -> Result<ServerName<'static>> {
+fn client_name(var: &str, raw: &str) -> Result<ServerName<'static>> {
     match ServerName::try_from(raw.to_string()) {
         Ok(name @ ServerName::DnsName(_)) => Ok(name),
-        _ => bail!("{CLIENT_NAME_ENV}={raw:?} is not a valid DNS name"),
+        _ => bail!("{var}={raw:?} is not a valid DNS name"),
     }
 }
 
@@ -189,13 +189,50 @@ fn control_tls_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Arc<C
                 )
             })?;
             Ok(Some(Arc::new(ControlTls {
-                client_name: client_name(&name)?,
+                client_name: client_name(CLIENT_NAME_ENV, &name)?,
                 config: Arc::new(build_server_config(&c, &k, &a)?),
             })))
         }
         _ => bail!(
             "control-API mTLS needs all of WAL_LISTENER_CONTROL_TLS_CERT / _TLS_KEY / _CLIENT_CA"
         ),
+    }
+}
+
+/// The admin API's mTLS vars: the port, the cert/key it presents, the CA that signs
+/// the operator's client cert, and the DNS SAN that cert must carry.
+const ADMIN_TLS_ENV: [&str; 5] = [
+    "WAL_LISTENER_ADMIN_TLS_PORT",
+    "WAL_LISTENER_ADMIN_TLS_CERT",
+    "WAL_LISTENER_ADMIN_TLS_KEY",
+    "WAL_LISTENER_ADMIN_CLIENT_CA",
+    "WAL_LISTENER_ADMIN_CLIENT_NAME",
+];
+
+/// Resolve the admin API's mTLS port and config; see [`admin_tls_from`].
+pub(crate) fn admin_tls_from_env() -> Result<Option<(u16, Arc<ControlTls>)>> {
+    admin_tls_from(|var| std::env::var(var).ok())
+}
+
+/// The admin API's mTLS: the same checks as the control API (CA chain, clientAuth,
+/// DNS SAN pin) against its own CA, which the cluster issues. None of
+/// [`ADMIN_TLS_ENV`] set → `None` (no mTLS port); a partial set is an error.
+fn admin_tls_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<(u16, Arc<ControlTls>)>> {
+    let [port, cert, key, ca, name] =
+        ADMIN_TLS_ENV.map(|var| get(var).filter(|s: &String| !s.is_empty()));
+    match (port, cert, key, ca, name) {
+        (None, None, None, None, None) => Ok(None),
+        (Some(p), Some(c), Some(k), Some(a), Some(n)) => {
+            let port = p
+                .parse::<u16>()
+                .with_context(|| format!("{}={p:?}", ADMIN_TLS_ENV[0]))?;
+            let tls = ControlTls {
+                client_name: client_name(ADMIN_TLS_ENV[4], &n)?,
+                config: Arc::new(build_server_config(&c, &k, &a)?),
+            };
+            Ok(Some((port, Arc::new(tls))))
+        }
+        _ => bail!("admin-API mTLS needs all of {}", ADMIN_TLS_ENV.join(" / ")),
     }
 }
 
@@ -350,6 +387,15 @@ mod tests {
         addr: std::net::SocketAddr,
         cfg: Arc<rustls::ClientConfig>,
     ) -> (bool, Option<Vec<u8>>) {
+        fetch(addr, cfg, "/v1/status").await
+    }
+
+    /// `GET path` over mTLS; see [`fetch_status`].
+    async fn fetch(
+        addr: std::net::SocketAddr,
+        cfg: Arc<rustls::ClientConfig>,
+        path: &str,
+    ) -> (bool, Option<Vec<u8>>) {
         let connector = tokio_rustls::TlsConnector::from(cfg);
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
@@ -362,9 +408,8 @@ mod tests {
             .peer_certificates()
             .and_then(|c| c.first())
             .map(|c| c.as_ref().to_vec());
-        let _ = tls
-            .write_all(b"GET /v1/status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-            .await;
+        let req = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let _ = tls.write_all(req.as_bytes()).await;
         let mut resp = Vec::new();
         let ok = tls.read_to_end(&mut resp).await.is_ok()
             && String::from_utf8_lossy(&resp).contains("200 OK");
@@ -375,7 +420,7 @@ mod tests {
     async fn spawn_server(cfg: rustls::ServerConfig) -> std::net::SocketAddr {
         let tls = ControlTls {
             config: Arc::new(cfg),
-            client_name: client_name(CP_NAME).unwrap(),
+            client_name: client_name(CLIENT_NAME_ENV, CP_NAME).unwrap(),
         };
         let shared_state = Arc::new(SharedState::default());
         shared_state.fsyncd_lsn.store(0x4FE2000, Ordering::Release); // 0/4FE2000
@@ -634,10 +679,105 @@ mod tests {
         assert_eq!(cfg.send_tls13_tickets, 0, "no resumption tickets");
         let tls = ControlTls {
             config: Arc::new(cfg),
-            client_name: client_name(CP_NAME).unwrap(),
+            client_name: client_name(CLIENT_NAME_ENV, CP_NAME).unwrap(),
         };
         let fresh = rustls::ServerConnection::new(tls.config.clone()).unwrap();
         assert!(fresh.peer_certificates().is_none());
         assert!(!tls.peer_allowed(&fresh), "no peer cert must be refused");
+    }
+
+    /// The admin mTLS vars are all-or-nothing: none → no mTLS port, a partial set or a
+    /// bad port / client name → an error, the full set → the port and config.
+    #[test]
+    fn admin_tls_needs_every_var_or_none() {
+        assert!(admin_tls_from(|_| None).unwrap().is_none());
+
+        let ca = gen_ca();
+        let server = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let files = [
+            write_tmp(&server.cert.pem()),
+            write_tmp(&server.key_pair.serialize_pem()),
+            write_tmp(&ca.0.pem()),
+        ];
+        let env = |overrides: &[(&str, &str)]| {
+            let mut map: std::collections::HashMap<String, String> = ADMIN_TLS_ENV[1..4]
+                .iter()
+                .zip(&files)
+                .map(|(k, f)| (k.to_string(), path_str(f.path()).to_string()))
+                .collect();
+            map.insert(ADMIN_TLS_ENV[0].into(), "8446".into());
+            map.insert(ADMIN_TLS_ENV[4].into(), CP_NAME.into());
+            for (k, v) in overrides {
+                map.insert(k.to_string(), v.to_string());
+            }
+            move |var: &str| map.get(var).cloned().filter(|v| !v.is_empty())
+        };
+
+        let (port, _) = admin_tls_from(env(&[])).unwrap().expect("full set");
+        assert_eq!(port, 8446);
+        for (var, bad) in [
+            (ADMIN_TLS_ENV[0], ""),
+            (ADMIN_TLS_ENV[0], "not-a-port"),
+            (ADMIN_TLS_ENV[2], ""),
+            (ADMIN_TLS_ENV[4], ""),
+            (ADMIN_TLS_ENV[4], "10.0.0.5"),
+        ] {
+            assert!(
+                admin_tls_from(env(&[(var, bad)])).is_err(),
+                "{var}={bad:?} must be refused"
+            );
+        }
+    }
+
+    /// The admin API over mTLS serves a client cert from its CA carrying the pinned DNS
+    /// SAN, and refuses a wrong SAN, another CA, and no client cert.
+    #[tokio::test]
+    async fn admin_mtls_pins_the_client_by_dns_san() {
+        let ca = gen_ca();
+        let server = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let ca_f = write_tmp(&ca.0.pem());
+        let srv_crt = write_tmp(&server.cert.pem());
+        let srv_key = write_tmp(&server.key_pair.serialize_pem());
+        let tls = ControlTls {
+            config: Arc::new(
+                build_server_config(
+                    path_str(srv_crt.path()),
+                    path_str(srv_key.path()),
+                    path_str(ca_f.path()),
+                )
+                .unwrap(),
+            ),
+            client_name: client_name(ADMIN_TLS_ENV[4], CP_NAME).unwrap(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(crate::listener::admin::serve(
+            listener,
+            Arc::new(SharedState::default()),
+            Some(Arc::new(tls)),
+        ));
+
+        let good = client_leaf(&ca, "operator", &[CP_NAME]);
+        assert!(
+            fetch(addr, client_config(Some(&good)), "/validate-shutdown")
+                .await
+                .0
+        );
+        let refused = [
+            (
+                "a wrong SAN",
+                Some(client_leaf(&ca, "x", &["other.example"])),
+            ),
+            ("another CA", Some(client_leaf(&gen_ca(), "x", &[CP_NAME]))),
+            ("no client cert", None),
+        ];
+        for (why, identity) in &refused {
+            assert!(
+                !fetch(addr, client_config(identity.as_ref()), "/validate-shutdown")
+                    .await
+                    .0,
+                "admin API must refuse {why}"
+            );
+        }
     }
 }
