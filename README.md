@@ -109,12 +109,12 @@ verifies the primary's server cert:
 | Server cert | `PGSSLROOTCERT` | `PGSSLMODE` | Checks |
 |---|---|---|---|
 | Signed by the resource's internal CA | the internal CA in `server-ca.crt` | `verify-full` | chain + `WAL_LISTENER_PRIMARY_SERVER_NAME` |
-| Publicly signed (ACME) | an explicit public CA bundle in `server-ca.crt` | `verify-full` | chain + `WAL_LISTENER_PRIMARY_SERVER_NAME` |
 | Internal CA, no expected name (older deployments) | the internal CA in `server-ca.crt` | `verify-ca` | chain only |
 
-The trust root is always a file the control plane writes; the container never falls back to
-system or bundled public roots. The file may hold several PEM certs, and a server cert that
-chains to any of them is accepted. A publicly signed cert needs the expected name: under
+`server-ca.crt` must hold the CA(s) the primary's server cert chains to; the container never
+falls back to system or bundled public roots. The file may hold several PEM certs, and a
+server cert that chains to any of them is accepted. Publicly signed primaries (a public CA
+bundle in `server-ca.crt`) are planned; they will need the expected name, since under
 verify-ca any cert from the public CAs would pass.
 
 `WAL_LISTENER_PRIMARY_SERVER_NAME` is the DNS name the cert must carry. A wildcard SAN
