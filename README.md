@@ -61,6 +61,21 @@ environment — there are no positional arguments. Run these steps:
   export PGSSLMODE=verify-ca PGSSLROOTCERT=/etc/walg/tls/server-ca.crt
   export PGSSLCERT=/etc/walg/tls/client.crt PGSSLKEY=/etc/walg/tls/client.key
   ```
+  In the container, the entrypoint takes `PGSSLCERT` / `PGSSLKEY` / `PGSSLROOTCERT` from the
+  environment when they are set, and otherwise uses the mounted-Secret defaults:
+
+  | Env var | Default |
+  |---|---|
+  | `PGSSLCERT` | `/etc/walg/tls/client.crt` |
+  | `PGSSLKEY` | `/etc/walg/tls/client.key` |
+  | `PGSSLROOTCERT` | `/etc/walg/tls/server-ca.crt` |
+
+  It always sets `PGSSLMODE=verify-ca`, and exits if any of the three files is unreadable.
+- **Subject-name parameters (optional, not enforced yet).** `WAL_LISTENER_PGSSL_SUBJECT_NAME`
+  (the name the primary's server cert is to carry) and
+  `WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME` (the name the control plane's client cert is to
+  carry) are accepted and logged at startup, as `…=<value> (not enforced yet)` or `… unset`.
+  Nothing checks them yet; any value, or none, is fine.
 - **Configure the slot + local partials dir** (the receiver joins the quorum as
   `WAL_LISTENER_APPLICATION_NAME` — optional, defaults to the slot — which must appear in
   `synchronous_standby_names`):
@@ -82,8 +97,8 @@ environment — there are no positional arguments. Run these steps:
   so set them outside local testing:
   ```sh
   export WAL_LISTENER_CONTROL_PORT=8444
-  export WAL_LISTENER_CONTROL_TLS_CERT=/etc/walg/tls/control.crt WAL_LISTENER_CONTROL_TLS_KEY=/etc/walg/tls/control.key
-  export WAL_LISTENER_CONTROL_CLIENT_CA=/etc/walg/tls/client-ca.crt
+  export WAL_LISTENER_CONTROL_TLS_CERT=/etc/walg/tls/control-server.crt WAL_LISTENER_CONTROL_TLS_KEY=/etc/walg/tls/control-server.key
+  export WAL_LISTENER_CONTROL_CLIENT_CA=/etc/walg/tls/control-client.ca
   export WAL_LISTENER_CONTROL_CLIENT_CN=my-control-plane   # pinned client-cert CN (required with mTLS)
   export WAL_LISTENER_MAX_RETAINED_BYTES=$((10 * 1024 * 1024 * 1024))
   export WAL_LISTENER_TCP_USER_TIMEOUT_SECS=15   # a silent primary ends the stream after this

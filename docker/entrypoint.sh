@@ -19,16 +19,24 @@
 #   WAL_LISTENER_PARTIAL_DIR (/var/lib/walg/partials),
 #   WAL_LISTENER_MAX_RETAINED_BYTES (10 GiB; the back-pressure budget),
 #   WAL_LISTENER_CONTROL_PORT (8444),
+#   PGSSLCERT / PGSSLKEY / PGSSLROOTCERT — paths to the replication client cert, key
+#     and the primary's server CA. Default to /etc/walg/tls/client.crt, client.key
+#     and server-ca.crt (the mounted-Secret layout below) when unset or empty.
+#   WAL_LISTENER_PGSSL_SUBJECT_NAME — the name the primary's server cert will be
+#     checked against; WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME — the name the control
+#     plane's client cert will be checked against. Both are only logged for now (not
+#     enforced yet); unset or any value is fine.
 #   WALG_LOG_LEVEL (NORMAL),
 #   AWS_ENDPOINT / AWS_S3_FORCE_PATH_STYLE (non-AWS S3; read by walrus directly),
 #   WALG_GS_ENDPOINT (fake-gcs-server; read by walrus directly).
 #
-# Mounted (ro) under /etc/walg/tls (from a K8s Secret):
+# Mounted (ro) under /etc/walg/tls (from a K8s Secret) unless PGSSL* point elsewhere:
 #   Replication mTLS (required; checked below): client.crt, client.key, server-ca.crt —
 #     the identity the receiver presents to stream from the primary (-> PGSSL*).
-#   Control-API mTLS (optional): the control server cert/key + client CA. Consumed
-#     directly by the binary via WAL_LISTENER_CONTROL_TLS_CERT/_TLS_KEY/_CLIENT_CA/
-#     _CLIENT_CN — not by this script.
+#   Control-API mTLS (optional): the control server cert/key + client CA, by default
+#     control-server.crt, control-server.key and control-client.ca. Consumed directly
+#     by the binary via WAL_LISTENER_CONTROL_TLS_CERT/_TLS_KEY/_CLIENT_CA/_CLIENT_CN
+#     (their paths come from those vars) — not by this script.
 
 set -euo pipefail
 
@@ -40,9 +48,11 @@ for var in WAL_LISTENER_PRIMARY_HOST WAL_LISTENER_PRIMARY_USER WAL_LISTENER_SLOT
   [ -n "${!var:-}" ] || die "$var is required"
 done
 
-# 2) Required certs
-for f in /etc/walg/tls/client.crt /etc/walg/tls/client.key \
-         /etc/walg/tls/server-ca.crt; do
+# 2) Required certs: from PGSSLCERT/PGSSLKEY/PGSSLROOTCERT, else the default mount.
+PGSSLCERT="${PGSSLCERT:-/etc/walg/tls/client.crt}"
+PGSSLKEY="${PGSSLKEY:-/etc/walg/tls/client.key}"
+PGSSLROOTCERT="${PGSSLROOTCERT:-/etc/walg/tls/server-ca.crt}"
+for f in "$PGSSLCERT" "$PGSSLKEY" "$PGSSLROOTCERT"; do
   [ -r "$f" ] || die "expected mounted secret at $f (mount it from a K8s Secret)"
 done
 
@@ -52,9 +62,7 @@ export PGPORT="${WAL_LISTENER_PRIMARY_PORT:-5432}"
 export PGUSER="$WAL_LISTENER_PRIMARY_USER"
 export PGDATABASE="${WAL_LISTENER_PRIMARY_DB:-postgres}"
 export PGSSLMODE=verify-ca
-export PGSSLCERT=/etc/walg/tls/client.crt
-export PGSSLKEY=/etc/walg/tls/client.key
-export PGSSLROOTCERT=/etc/walg/tls/server-ca.crt
+export PGSSLCERT PGSSLKEY PGSSLROOTCERT
 
 # wal-listener reads WAL_LISTENER_PARTIAL_DIR (inherited from the env); 
 PARTIAL_DIR="${WAL_LISTENER_PARTIAL_DIR:-/var/lib/walg/partials}"
@@ -89,6 +97,15 @@ mkdir -p "$PARTIAL_DIR"
 # 4) Hand off to wal-listener as PID 1 ---------------------------------------
 log "primary=$PGHOST:$PGPORT slot=$WAL_LISTENER_SLOT_NAME partial_dir=$PARTIAL_DIR"
 log "control_port=${WAL_LISTENER_CONTROL_PORT:-<disabled>} log=$WALG_LOG_LEVEL"
+log "pg tls: sslmode=$PGSSLMODE cert=$PGSSLCERT key=$PGSSLKEY rootcert=$PGSSLROOTCERT"
+# Subject-name params: accepted and logged only, nothing checks them yet.
+for var in WAL_LISTENER_PGSSL_SUBJECT_NAME WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME; do
+  if [ -n "${!var:-}" ]; then
+    log "$var=${!var} (not enforced yet)"
+  else
+    log "$var unset"
+  fi
+done
 if [ -n "${WALG_S3_PREFIX:-}" ]; then
   log "storage=s3 prefix=$WALG_S3_PREFIX endpoint=${AWS_ENDPOINT_URL:-${AWS_ENDPOINT:-<default>}}"
 else
