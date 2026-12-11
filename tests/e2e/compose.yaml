@@ -123,9 +123,9 @@ services:
         cp /seed/repl.crt    /etc/walg/tls/pgssl-client.crt
         cp /seed/repl.key    /etc/walg/tls/pgssl-client.key
         cp /seed/ca.crt      /etc/walg/tls/server-ca.crt
-        cp /seed/ca.crt      /etc/walg/tls/ca.crt
-        cp /seed/control.crt /etc/walg/tls/control.crt
-        cp /seed/control.key /etc/walg/tls/control.key
+        cp /seed/ca.crt      /etc/walg/tls/control-client.ca
+        cp /seed/control.crt /etc/walg/tls/control-server.crt
+        cp /seed/control.key /etc/walg/tls/control-server.key
         chown -R 10001:10001 /etc/walg/tls
         chmod 600 /etc/walg/tls/*.key
 
@@ -153,9 +153,9 @@ services:
       WAL_LISTENER_SLOT_NAME: receiver
       # Control API mTLS (default): serve the control cert and require a client cert.
       WAL_LISTENER_CONTROL_PORT: "8444"
-      WAL_LISTENER_CONTROL_TLS_CERT: /etc/walg/tls/control.crt
-      WAL_LISTENER_CONTROL_TLS_KEY: /etc/walg/tls/control.key
-      WAL_LISTENER_CONTROL_CLIENT_CA: /etc/walg/tls/ca.crt
+      WAL_LISTENER_CONTROL_TLS_CERT: /etc/walg/tls/control-server.crt
+      WAL_LISTENER_CONTROL_TLS_KEY: /etc/walg/tls/control-server.key
+      WAL_LISTENER_CONTROL_CLIENT_CA: /etc/walg/tls/control-client.ca
       WAL_LISTENER_CONTROL_CLIENT_CN: wal-listener-cp
       # Admin API: plain HTTP, read-only, separate port from the mTLS control API.
       WAL_LISTENER_ADMIN_API_PORT: "8445"

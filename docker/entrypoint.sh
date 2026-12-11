@@ -33,9 +33,10 @@
 # Mounted (ro) under /etc/walg/tls (from a K8s Secret) unless PGSSL* point elsewhere:
 #   Replication mTLS (required; checked below): client.crt, client.key, server-ca.crt —
 #     the identity the receiver presents to stream from the primary (-> PGSSL*).
-#   Control-API mTLS (optional): the control server cert/key + client CA. Consumed
-#     directly by the binary via WAL_LISTENER_CONTROL_TLS_CERT/_TLS_KEY/_CLIENT_CA/
-#     _CLIENT_CN — not by this script.
+#   Control-API mTLS (optional): the control server cert/key + client CA, by default
+#     control-server.crt, control-server.key and control-client.ca. Consumed directly
+#     by the binary via WAL_LISTENER_CONTROL_TLS_CERT/_TLS_KEY/_CLIENT_CA/_CLIENT_CN
+#     (their paths come from those vars) — not by this script.
 
 set -euo pipefail
 
