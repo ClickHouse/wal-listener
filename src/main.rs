@@ -127,6 +127,8 @@ impl Cli {
                     .get("WAL_LISTENER_STAMP_DELAY_SECS")
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(DEFAULT_STAMP_DELAY_SECS);
+                // Plaintext or unverified PG TLS is opt-in only.
+                listener::check_pg_tls(&cfg, vars.get(listener::PG_INSECURE_ENV).as_deref())?;
                 let primary_server_name = listener::primary_server_name(
                     vars.get("WAL_LISTENER_PRIMARY_SERVER_NAME"),
                     &cfg,

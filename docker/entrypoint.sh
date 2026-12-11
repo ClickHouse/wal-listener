@@ -24,6 +24,8 @@
 #   WAL_LISTENER_CONTROL_PORT (8444),
 #   WAL_LISTENER_CONTROL_INSECURE=1 — serve the control API in the clear (tests only;
 #     without it the binary refuses to start unless control mTLS is configured),
+#   WAL_LISTENER_PG_INSECURE=1 — passed through to the binary (tests only); unused
+#     here, since this script always sets verify-ca or verify-full,
 #   WALG_LOG_LEVEL (NORMAL),
 #   AWS_ENDPOINT / AWS_S3_FORCE_PATH_STYLE (non-AWS S3; read by walrus directly),
 #   WALG_GS_ENDPOINT (fake-gcs-server; read by walrus directly).

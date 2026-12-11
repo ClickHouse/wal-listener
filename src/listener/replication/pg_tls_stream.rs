@@ -51,6 +51,41 @@ pub(crate) fn primary_server_name(raw: Option<String>, cfg: &PgConfig) -> Result
     Ok(Some(name))
 }
 
+/// The env var that opts into a PG connection that may run unencrypted or unverified.
+pub(crate) const PG_INSECURE_ENV: &str = "WAL_LISTENER_PG_INSECURE";
+
+/// Refuse a primary connection that could run in plaintext or with an unverified
+/// server cert, unless `insecure` is exactly `"1"` (`WAL_LISTENER_PG_INSECURE`).
+/// Allowed: verify-ca, verify-full, and require with `PGSSLROOTCERT` set (walrus
+/// then verifies the chain, as libpq-compatible pgx does). Refused: disable, allow,
+/// prefer — also what walrus picks when `PGSSLMODE` is unset — and require without a
+/// root, which encrypts but accepts any cert. Applies to both the replication stream
+/// and the poller's control connection, which share `cfg`.
+pub(crate) fn check_pg_tls(cfg: &PgConfig, insecure: Option<&str>) -> Result<()> {
+    let verified = match cfg.sslmode {
+        SslMode::VerifyCa | SslMode::VerifyFull => true,
+        SslMode::Require => cfg.tls.rootcert.as_deref().is_some_and(|r| !r.is_empty()),
+        SslMode::Disable | SslMode::Allow | SslMode::Prefer => false,
+    };
+    if verified {
+        return Ok(());
+    }
+    let mode = format!("{:?}", cfg.sslmode);
+    if insecure == Some("1") {
+        tracing::warn!(
+            target = "wal_receive",
+            "{PG_INSECURE_ENV}=1: the primary connection (sslmode={mode}) may be unencrypted \
+             or unverified"
+        );
+        return Ok(());
+    }
+    bail!(
+        "PGSSLMODE={mode} (also the default when PGSSLMODE is unset) can run the primary \
+         connection unencrypted or unverified: set PGSSLMODE=verify-ca or verify-full (or \
+         require with PGSSLROOTCERT), or {PG_INSECURE_ENV}=1 for local/tests only"
+    )
+}
+
 /// The name TLS verifies the server cert against (and sends as SNI): the expected
 /// server name when configured, else the dial host.
 pub(super) fn tls_server_name(
@@ -323,6 +358,66 @@ mod tests {
         let ca = gen_ca();
         let port = fake_pg(&ca, &["pg.abc.private.example"]);
         assert!(handshake(&ca, port, None).is_err());
+    }
+
+    fn pg_cfg(sslmode: SslMode, rootcert: Option<&str>) -> PgConfig {
+        PgConfig {
+            host: "10.0.0.5".into(),
+            port: 5432,
+            user: "u".into(),
+            password: None,
+            database: "d".into(),
+            application_name: "a".into(),
+            sslmode,
+            tls: TlsParams {
+                rootcert: rootcert.map(str::to_string),
+                ..TlsParams::default()
+            },
+        }
+    }
+
+    #[test]
+    fn weak_pg_tls_is_refused_without_the_insecure_opt_in() {
+        let weak = [
+            pg_cfg(SslMode::Disable, None),
+            pg_cfg(SslMode::Allow, Some("/ca.crt")),
+            pg_cfg(SslMode::Prefer, Some("system")),
+            pg_cfg(SslMode::Require, None),
+            pg_cfg(SslMode::Require, Some("")),
+        ];
+        for cfg in &weak {
+            for flag in [None, Some("0"), Some("true"), Some("")] {
+                let err = check_pg_tls(cfg, flag).unwrap_err();
+                assert!(err.to_string().contains(PG_INSECURE_ENV), "{err}");
+            }
+            check_pg_tls(cfg, Some("1")).expect("the explicit opt-in allows it");
+        }
+    }
+
+    #[test]
+    fn pg_tls_with_a_verified_chain_needs_no_opt_in() {
+        for cfg in [
+            pg_cfg(SslMode::VerifyCa, Some("/ca.crt")),
+            pg_cfg(SslMode::VerifyFull, Some("system")),
+            pg_cfg(SslMode::Require, Some("/ca.crt")),
+        ] {
+            check_pg_tls(&cfg, None).unwrap();
+        }
+    }
+
+    /// walrus maps an unset PGSSLMODE to prefer, which must be refused.
+    #[test]
+    fn an_unset_pgsslmode_is_refused() {
+        // `Vars` reads the process env; this only holds where PGSSLMODE is unset.
+        if std::env::var_os("PGSSLMODE").is_some() {
+            return;
+        }
+        let mut env = tempfile::NamedTempFile::new().unwrap();
+        env.write_all(b"PGUSER=repl\n").unwrap();
+        let vars = walrus::config::Vars::load(env.path()).unwrap();
+        let cfg = PgConfig::resolve(&vars).unwrap();
+        assert_eq!(cfg.sslmode, SslMode::Prefer, "walrus's default");
+        assert!(check_pg_tls(&cfg, None).is_err());
     }
 
     #[test]

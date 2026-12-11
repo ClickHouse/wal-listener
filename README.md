@@ -119,6 +119,11 @@ keeps the expected name. Without it, verify-full checks the dial host itself, wh
 DNS-named cert does not cover when `PGHOST` is an IP. Setting it under `verify-ca` logs a
 warning, since verify-ca never checks names.
 
+Plaintext or an unverified server cert is opt-in only. At startup the listener refuses
+`PGSSLMODE=disable`, `allow`, `prefer` (also walrus's default when `PGSSLMODE` is unset)
+and `require` without `PGSSLROOTCERT`, unless `WAL_LISTENER_PG_INSECURE=1`; see
+[Dev/test-only flags](#devtest-only-flags).
+
 The container entrypoint picks the mode from what is mounted: a non-empty
 `/etc/walg/tls/server-ca.crt` is the trust root, otherwise `PGSSLROOTCERT=system`; with
 `WAL_LISTENER_PRIMARY_SERVER_NAME` it uses verify-full, without it verify-ca, and it refuses
@@ -135,6 +140,18 @@ reload that fails keeps the last good files and logs a warning.
 - `GET /v1/status` — `lastAcceptedLsn` (the highest LSN the receiver vouches for) and the primary it streams from.
 - `POST /v1/upload` `{"fromLsn", "toLsn"}` — upload retained WAL up to `toLsn` to the tail folder; `409` if `toLsn` is past what the receiver holds.
 - `POST /v1/connect` `{"host", "port"}` — stream from a new primary after promotion, without a restart.
+
+## Dev/test-only flags
+
+Every connection is encrypted and verified by default; these turn that off, for local
+development and tests only. Each logs a warning at startup. Only the value `1` counts.
+
+- `WAL_LISTENER_CONTROL_INSECURE=1` — serve the control API over plain, unauthenticated
+  HTTP when no control TLS is configured. Without it the listener exits.
+- `WAL_LISTENER_PG_INSECURE=1` — allow a primary connection that may be unencrypted or
+  unverified (`PGSSLMODE` unset, `disable`, `allow`, `prefer`, or `require` without
+  `PGSSLROOTCERT`), for both the replication stream and the status queries. Without it
+  the listener exits.
 
 ## Admin API
 
