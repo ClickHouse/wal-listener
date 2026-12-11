@@ -16,15 +16,31 @@ use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::conn::PgConfig;
 use walrus::pg::wal::segment;
 
+/// The primary to stream from: its connection parameters (the dial host changes on
+/// re-target) and the name its server cert must carry (fixed for the listener's life).
+pub(crate) struct Primary {
+    pub pg_config: PgConfig,
+    pub server_name: Option<String>,
+}
+
 pub(crate) async fn run(
     settings: &WalrusSettings,
     archive_dir: &Path,
-    pg_config: PgConfig,
+    primary: Primary,
     slot_name: String,
     max_retained_bytes: u64,
     tcp_user_timeout_secs: u64,
     stamp_delay_secs: u64,
 ) -> Result<()> {
+    let Primary {
+        pg_config,
+        server_name: primary_server_name,
+    } = primary;
+    // Control-API TLS first: a misconfiguration (or plain HTTP without the explicit
+    // opt-in) must stop the process before it joins the quorum, not leave it acking
+    // WAL with an unreachable or unauthenticated control API.
+    let control_tls = api::control_tls_from_env().context("control API TLS")?;
+
     // Shared services.
     let shared_state = Arc::new(SharedState::default());
     // Seed the `SharedState::target_primary` from config
@@ -102,12 +118,14 @@ pub(crate) async fn run(
     let ctrl_loop = tokio::spawn(control::run(
         shared_state.clone(),
         pg_config.clone(),
+        primary_server_name.clone(),
         disk_manager,
     ));
     let api = tokio::spawn(api::serve_api(
         shared_state.clone(),
         Some(uploader.clone()),
         prev_instance_stamp_frontier,
+        control_tls,
     ));
     let admin_api = tokio::spawn(admin::serve_admin_api(shared_state.clone()));
     let stamper = {
@@ -124,6 +142,7 @@ pub(crate) async fn run(
             seg_size,
             tcp_user_timeout: std::time::Duration::from_secs(tcp_user_timeout_secs),
             stamp_delay: std::time::Duration::from_secs(stamp_delay_secs),
+            server_name: primary_server_name,
         };
         WalProcessor::new(config, pg_config, shared_state, shutdown).run(recovery_lsn)
     })

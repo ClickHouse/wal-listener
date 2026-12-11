@@ -10,11 +10,14 @@
 //!   pinning verifier ([`tls::control_tls_from_env`]).
 //! - [`routes`] — request routing, the `/v1/*` handlers, and their request types.
 //!
-//! **Security:** mTLS with client-CN pinning; see the [`tls`] module docs. With
-//! the control-TLS env unset we fall back to plain HTTP (local/tests).
+//! **Security:** mTLS with client-CN pinning and hot-reloaded cert material; see
+//! the [`tls`] module docs. Fail-closed: with the control-TLS env unset the process
+//! refuses to start unless `WAL_LISTENER_CONTROL_INSECURE=1` asks for plain HTTP.
 
 mod routes;
 mod tls;
+
+pub(crate) use tls::control_tls_from_env;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,18 +39,20 @@ pub(crate) struct ApiState {
     pub prev_instance_stamp_frontier: u64,
 }
 
-/// Bind and serve the control API, resolving everything from the environment: the
-/// listen port (`WAL_LISTENER_CONTROL_PORT`, default `8444`; the bind host is fixed at
-/// `0.0.0.0`) and mTLS ([`tls::control_tls_from_env`]). Every failure here is
-/// non-fatal — the receiver still acks WAL; the CP just degrades to
-/// promote-at-standby-LSN — so we log and return rather than propagate. Runs until
-/// the spawned task is aborted.
+/// Bind and serve the control API: the listen port comes from
+/// `WAL_LISTENER_CONTROL_PORT` (default `8444`; the bind host is fixed at `0.0.0.0`),
+/// `tls` from [`control_tls_from_env`], resolved by the caller before spawning so a
+/// TLS misconfiguration stops the process instead of leaving the API down. A bind
+/// failure is non-fatal — the receiver still acks WAL; the CP just degrades to
+/// promote-at-standby-LSN — so we log and return. Runs until the spawned task is
+/// aborted.
 /// `uploader` is the DR-tail handle when that lane is enabled, else `None`
 /// (`/v1/upload` then reports "not configured").
 pub(crate) async fn serve_api(
     shared_state: Arc<SharedState>,
     uploader: Option<Arc<Uploader>>,
     prev_instance_stamp_frontier: u64,
+    tls: Option<Arc<rustls::ServerConfig>>,
 ) {
     // Only the port is configurable; the bind host is fixed at 0.0.0.0.
     let port = std::env::var("WAL_LISTENER_CONTROL_PORT")
@@ -55,16 +60,6 @@ pub(crate) async fn serve_api(
         .and_then(|p| p.parse::<u16>().ok())
         .unwrap_or(8444);
     let listen = format!("0.0.0.0:{port}");
-    // Resolve mTLS before binding: a bad/partial cert env is refused outright
-    // rather than silently served in the clear — the control API must never be
-    // reachable unauthenticated.
-    let tls = match tls::control_tls_from_env() {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::error!(target = "sync_replica_api", "control API TLS config: {e:#}");
-            return;
-        }
-    };
     let listener = match TcpListener::bind(&listen).await {
         Ok(l) => l,
         Err(e) => {

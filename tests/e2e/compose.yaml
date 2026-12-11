@@ -142,6 +142,10 @@ services:
       <<: *s3-env
       # Primary connection over mTLS.
       WAL_LISTENER_PRIMARY_HOST: primary
+      # verify-full against this SAN. It is per-listener: after a failover the
+      # receiver dials the standby's IP and still expects this name (the shared
+      # e2e server cert carries it).
+      WAL_LISTENER_PRIMARY_SERVER_NAME: primary
       WAL_LISTENER_PRIMARY_USER: repl
       WAL_LISTENER_SLOT_NAME: receiver
       # Control API mTLS (default): serve the control cert and require a client cert.

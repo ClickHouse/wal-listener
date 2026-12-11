@@ -58,9 +58,12 @@ environment — there are no positional arguments. Run these steps:
 - **Configure the primary connection** (libpq vars, read directly by the binary):
   ```sh
   export PGHOST=primary.example.com PGPORT=5432 PGUSER=repl PGDATABASE=postgres
-  export PGSSLMODE=verify-ca PGSSLROOTCERT=/etc/walg/tls/server-ca.crt
+  export PGSSLMODE=verify-full PGSSLROOTCERT=/etc/walg/tls/server-ca.crt
   export PGSSLCERT=/etc/walg/tls/client.crt PGSSLKEY=/etc/walg/tls/client.key
+  # The DNS name the primary's server cert must carry, when PGHOST is an IP:
+  export WAL_LISTENER_PRIMARY_SERVER_NAME=pg.abc.private.example.com
   ```
+  See [Primary TLS](#primary-tls) for the verification modes.
 - **Configure the slot + local partials dir** (the receiver joins the quorum as
   `WAL_LISTENER_APPLICATION_NAME` — optional, defaults to the slot — which must appear in
   `synchronous_standby_names`):
@@ -77,9 +80,10 @@ environment — there are no positional arguments. Run these steps:
   export GOOGLE_APPLICATION_CREDENTIALS=
   ```
 - **Secure the control API, set the retention budget, log level and admin API.** The control
-  API always listens on `WAL_LISTENER_CONTROL_PORT` (default 8444); without the three
-  `WAL_LISTENER_CONTROL_TLS_*` / `_CLIENT_CA` vars it serves **plain, unauthenticated HTTP**,
-  so set them outside local testing:
+  API always listens on `WAL_LISTENER_CONTROL_PORT` (default 8444) and requires mTLS: without
+  `WAL_LISTENER_CONTROL_TLS_CERT` / `_TLS_KEY` / `_CLIENT_CA` / `_CLIENT_CN` the listener
+  exits at startup, as it does on any control TLS error. `WAL_LISTENER_CONTROL_INSECURE=1`
+  serves plain, unauthenticated HTTP instead, for local testing only:
   ```sh
   export WAL_LISTENER_CONTROL_PORT=8444
   export WAL_LISTENER_CONTROL_TLS_CERT=/etc/walg/tls/control.crt WAL_LISTENER_CONTROL_TLS_KEY=/etc/walg/tls/control.key
@@ -96,9 +100,37 @@ environment — there are no positional arguments. Run these steps:
   wal-listener
   ```
 
+## Primary TLS
+
+The listener streams from the primary over mTLS, presenting `PGSSLCERT`/`PGSSLKEY`. How it
+verifies the primary's server cert:
+
+| Server cert | `PGSSLROOTCERT` | `PGSSLMODE` | Checks |
+|---|---|---|---|
+| Signed by the resource's internal CA | the CA file | `verify-full` | chain + `WAL_LISTENER_PRIMARY_SERVER_NAME` |
+| Publicly signed (ACME) | `system` (bundled public roots; forces verify-full) | any | chain + `WAL_LISTENER_PRIMARY_SERVER_NAME` |
+| Internal CA, no expected name (older deployments) | the CA file | `verify-ca` | chain only |
+
+`WAL_LISTENER_PRIMARY_SERVER_NAME` is the DNS name the cert must carry. A wildcard SAN
+covers it, e.g. `*.<ubid>.private.<suffix>` covers `pg.<ubid>.private.<suffix>`. The
+listener still dials `PGHOST` (usually an IP); only the TLS check uses the name. It is fixed
+for the listener's life, so `POST /v1/connect` after a failover changes the dial host and
+keeps the expected name. Without it, verify-full checks the dial host itself, which a
+DNS-named cert does not cover when `PGHOST` is an IP. Setting it under `verify-ca` logs a
+warning, since verify-ca never checks names.
+
+The container entrypoint picks the mode from what is mounted: a non-empty
+`/etc/walg/tls/server-ca.crt` is the trust root, otherwise `PGSSLROOTCERT=system`; with
+`WAL_LISTENER_PRIMARY_SERVER_NAME` it uses verify-full, without it verify-ca, and it refuses
+to start with public roots and no name. It logs the mode and trust root it chose.
+
 ## Control API
 
-Port `WAL_LISTENER_CONTROL_PORT` (default 8444):
+Port `WAL_LISTENER_CONTROL_PORT` (default 8444), mTLS. The client cert must chain to
+`WAL_LISTENER_CONTROL_CLIENT_CA` and carry the Subject CN `WAL_LISTENER_CONTROL_CLIENT_CN`.
+The server cert/key and the client CA are re-read when their files change (checked at most
+every 5 s, on the next handshake), so rotating the mounted K8s Secret needs no restart. A
+reload that fails keeps the last good files and logs a warning.
 
 - `GET /v1/status` — `lastAcceptedLsn` (the highest LSN the receiver vouches for) and the primary it streams from.
 - `POST /v1/upload` `{"fromLsn", "toLsn"}` — upload retained WAL up to `toLsn` to the tail folder; `409` if `toLsn` is past what the receiver holds.

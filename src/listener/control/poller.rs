@@ -30,10 +30,12 @@ const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// gate and fires the disk-manager sweep, which does the retention work: prune, fall-
 /// back-archive a stalled backlog, and apply back-pressure.
 /// Keeps Control connection to the primary PG to keep track of peer replication and
-/// archival progress.
+/// archival progress. `server_name` (the expected PG server-cert name) is fixed for
+/// the listener's life; a re-target only changes `cfg.host`/`cfg.port`.
 pub(crate) async fn run(
     shared_state: Arc<SharedState>,
     cfg: PgConfig,
+    server_name: Option<String>,
     disk_manager: Arc<DiskManager>,
 ) {
     let mut cfg = cfg;
@@ -91,7 +93,7 @@ pub(crate) async fn run(
             match bounded(
                 "poller connect",
                 CONTROL_CONNECT_TIMEOUT,
-                ControlConn::connect(&cfg),
+                ControlConn::connect(&cfg, server_name.as_deref()),
             )
             .await
             {

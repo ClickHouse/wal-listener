@@ -1,6 +1,7 @@
 # x509 v3 extensions for the E2E PostgreSQL server certificate (primary + standby,
-# which share one image/cert). serverAuth + SANs covering the compose service names so
-# it also satisfies verify-full if a later phase wants it (verify-ca ignores hostname).
+# which share one image/cert). serverAuth + SANs covering the compose service names: the
+# receiver runs verify-full against WAL_LISTENER_PRIMARY_SERVER_NAME=primary, also after
+# re-targeting to the standby.
 [v3_server]
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature, keyEncipherment

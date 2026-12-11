@@ -38,8 +38,9 @@ the certs are **baked** into the images (pg → `/etc/pg-tls/`, receiver →
   `pg_hba` `hostssl … repl … cert` (client-cert auth, CN=repl).
 - **standby** — connects to the primary with `sslmode=verify-ca` + the `repl` client
   cert (base backup + streaming).
-- **receiver** — `PGSSLMODE=verify-ca` + `PGSSLROOTCERT`/`PGSSLCERT`/`PGSSLKEY` at
-  `/etc/walg/tls/`, streaming as `repl` over mTLS.
+- **receiver** — `PGSSLMODE=verify-full` against `WAL_LISTENER_PRIMARY_SERVER_NAME=primary`
+  (a SAN of `server.crt`, so it also holds after re-targeting to the standby) +
+  `PGSSLROOTCERT`/`PGSSLCERT`/`PGSSLKEY` at `/etc/walg/tls/`, streaming as `repl` over mTLS.
 
 - **control API** — the receiver serves `control.crt` and accepts only `CN=wal-listener-cp`
   (`WAL_LISTENER_CONTROL_*`).
