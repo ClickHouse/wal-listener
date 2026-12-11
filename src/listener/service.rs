@@ -43,7 +43,8 @@ pub(crate) async fn run(
     let uploader_storage = settings.build_storage().context(
         "build object storage for the WAL receiver (WALG_S3_PREFIX or WALG_GS_PREFIX required)",
     )?;
-    let disk = DiskFs::new(archive_dir.to_path_buf(), seg_size);
+    let disk =
+        DiskFs::new(archive_dir.to_path_buf(), seg_size).context("load retained WAL inventory")?;
     let uploader = Arc::new(Uploader::new(
         uploader_storage,
         settings.clone(),
@@ -64,10 +65,7 @@ pub(crate) async fn run(
     }
 
     // 3. Recover position, so upload API can unblock failover even in case of listener restart.
-    let recovery_lsn = disk
-        .recover_position()
-        .await
-        .context("recover durable frontier from the retained WAL directory")?;
+    let recovery_lsn = disk.recover_position().await;
     shared_state
         .fsyncd_lsn
         .store(recovery_lsn.unwrap_or(0), Ordering::Release);
@@ -116,12 +114,10 @@ pub(crate) async fn run(
     };
 
     // 5. Replication loop — the only part that needs a primary; it retries itself.
-    let archive = archive_dir.to_path_buf();
     let recv = tokio::task::spawn_blocking(move || {
         let config = ProcessorConfig {
-            archive_dir: archive,
+            disk,
             slot_name,
-            seg_size,
             tcp_user_timeout: std::time::Duration::from_secs(tcp_user_timeout_secs),
             stamp_delay: std::time::Duration::from_secs(stamp_delay_secs),
         };
