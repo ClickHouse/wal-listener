@@ -113,7 +113,8 @@ verifies the primary's server cert:
 
 `server-ca.crt` must hold the CA(s) the primary's server cert chains to; the container never
 falls back to system or bundled public roots. The file may hold several PEM certs, and a
-server cert that chains to any of them is accepted. Publicly signed primaries (a public CA
+server cert that chains to any of them is accepted; ubicloud writes a 2-root bundle per
+resource (current and next CA) so a CA rotation overlaps. Publicly signed primaries (a public CA
 bundle in `server-ca.crt`) are planned; they will need the expected name, since under
 verify-ca any cert from the public CAs would pass.
 

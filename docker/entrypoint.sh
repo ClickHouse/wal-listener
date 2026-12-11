@@ -34,8 +34,9 @@
 #   Replication mTLS (required; checked below): client.crt, client.key — the identity
 #     the receiver presents to stream from the primary (-> PGSSLCERT/PGSSLKEY).
 #   server-ca.crt (required, non-empty): the CA(s) the primary's server cert chains
-#     to (-> PGSSLROOTCERT), one or more PEM certs. There is no system-roots fallback;
-#     publicly signed primaries (a public CA bundle here) are planned.
+#     to (-> PGSSLROOTCERT), one or more PEM certs; ubicloud writes a 2-root bundle per
+#     resource so a CA rotation overlaps. There is no system-roots fallback; publicly
+#     signed primaries (a public CA bundle here) are planned.
 #   Control-API mTLS (required unless WAL_LISTENER_CONTROL_INSECURE=1): the control
 #     server cert/key + client CA. Consumed directly by the binary via
 #     WAL_LISTENER_CONTROL_TLS_CERT/_TLS_KEY/_CLIENT_CA, plus _CLIENT_NAME (the DNS
