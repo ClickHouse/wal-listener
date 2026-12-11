@@ -31,14 +31,16 @@
 #   WALG_GS_ENDPOINT (fake-gcs-server; read by walrus directly).
 #
 # Mounted (ro) under /etc/walg/tls (from a K8s Secret):
-#   Replication mTLS (required; checked below): client.crt, client.key — the identity
-#     the receiver presents to stream from the primary (-> PGSSLCERT/PGSSLKEY).
-#   server-ca.crt (required, non-empty): the CA(s) the primary's server cert chains
-#     to (-> PGSSLROOTCERT), one or more PEM certs; ubicloud writes a 2-root bundle per
-#     resource so a CA rotation overlaps. There is no system-roots fallback; publicly
-#     signed primaries (a public CA bundle here) are planned.
+#   replication-client.crt, replication-client.key (required; checked below): the
+#     identity the receiver presents to stream from the primary (-> PGSSLCERT/PGSSLKEY).
+#   replication-server.ca (required, non-empty): the CA(s) the primary's server cert
+#     chains to (-> PGSSLROOTCERT), one or more PEM certs; ubicloud writes a 2-root
+#     bundle per resource so a CA rotation overlaps. There is no system-roots fallback;
+#     publicly signed primaries (a public CA bundle here) are planned.
+#   Only these names are read; the older client.crt / client.key / server-ca.crt are not.
 #   Control-API mTLS (required unless WAL_LISTENER_CONTROL_INSECURE=1): the control
-#     server cert/key + client CA. Consumed directly by the binary via
+#     server cert/key (control-server.crt/.key) + client CA (control-client.ca).
+#     Consumed directly by the binary via
 #     WAL_LISTENER_CONTROL_TLS_CERT/_TLS_KEY/_CLIENT_CA, plus _CLIENT_NAME (the DNS
 #     SAN the control plane's client cert must carry) — not by this script — and
 #     read once at startup (rotation restarts the pod). _CLIENT_CN is deprecated and
@@ -55,7 +57,7 @@ for var in WAL_LISTENER_PRIMARY_HOST WAL_LISTENER_PRIMARY_USER WAL_LISTENER_SLOT
 done
 
 # 2) Required certs (the replication client identity)
-for f in /etc/walg/tls/client.crt /etc/walg/tls/client.key; do
+for f in /etc/walg/tls/replication-client.crt /etc/walg/tls/replication-client.key; do
   [ -r "$f" ] || die "expected mounted secret at $f (mount it from a K8s Secret)"
 done
 
@@ -64,12 +66,12 @@ export PGHOST="$WAL_LISTENER_PRIMARY_HOST"
 export PGPORT="${WAL_LISTENER_PRIMARY_PORT:-5432}"
 export PGUSER="$WAL_LISTENER_PRIMARY_USER"
 export PGDATABASE="${WAL_LISTENER_PRIMARY_DB:-postgres}"
-export PGSSLCERT=/etc/walg/tls/client.crt
-export PGSSLKEY=/etc/walg/tls/client.key
+export PGSSLCERT=/etc/walg/tls/replication-client.crt
+export PGSSLKEY=/etc/walg/tls/replication-client.key
 
 # Trust root for the primary's server cert: always the mounted bundle, never the
 # system roots. A missing or empty file is a broken Secret, not a public-cert signal.
-SERVER_CA=/etc/walg/tls/server-ca.crt
+SERVER_CA=/etc/walg/tls/replication-server.ca
 [ -s "$SERVER_CA" ] || die "expected a non-empty CA bundle at $SERVER_CA (the CA(s) the primary's server cert chains to; mount it from a K8s Secret)"
 export PGSSLROOTCERT="$SERVER_CA"
 

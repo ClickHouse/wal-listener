@@ -351,7 +351,7 @@ mod tests {
         assert!(handshake(&ca, port, Some("b.a.x.example")).is_err());
     }
 
-    /// `server-ca.crt` may hold several CAs: a server cert that
+    /// `replication-server.ca` may hold several CAs: a server cert that
     /// chains to a cert other than the first one in the file is trusted.
     #[test]
     fn verify_full_trusts_any_cert_in_a_multi_pem_root_bundle() {

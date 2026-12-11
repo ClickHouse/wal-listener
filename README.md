@@ -58,8 +58,8 @@ environment — there are no positional arguments. Run these steps:
 - **Configure the primary connection** (libpq vars, read directly by the binary):
   ```sh
   export PGHOST=primary.example.com PGPORT=5432 PGUSER=repl PGDATABASE=postgres
-  export PGSSLMODE=verify-full PGSSLROOTCERT=/etc/walg/tls/server-ca.crt
-  export PGSSLCERT=/etc/walg/tls/client.crt PGSSLKEY=/etc/walg/tls/client.key
+  export PGSSLMODE=verify-full PGSSLROOTCERT=/etc/walg/tls/replication-server.ca
+  export PGSSLCERT=/etc/walg/tls/replication-client.crt PGSSLKEY=/etc/walg/tls/replication-client.key
   # The DNS name the primary's server cert must carry, when PGHOST is an IP:
   export WAL_LISTENER_PRIMARY_SERVER_NAME=pg.abc.private.example.com
   ```
@@ -86,8 +86,8 @@ environment — there are no positional arguments. Run these steps:
   serves plain, unauthenticated HTTP instead, for local testing only:
   ```sh
   export WAL_LISTENER_CONTROL_PORT=8444
-  export WAL_LISTENER_CONTROL_TLS_CERT=/etc/walg/tls/control.crt WAL_LISTENER_CONTROL_TLS_KEY=/etc/walg/tls/control.key
-  export WAL_LISTENER_CONTROL_CLIENT_CA=/etc/walg/tls/client-ca.crt
+  export WAL_LISTENER_CONTROL_TLS_CERT=/etc/walg/tls/control-server.crt WAL_LISTENER_CONTROL_TLS_KEY=/etc/walg/tls/control-server.key
+  export WAL_LISTENER_CONTROL_CLIENT_CA=/etc/walg/tls/control-client.ca
   # DNS SAN the control plane's client cert must carry (required with mTLS):
   export WAL_LISTENER_CONTROL_CLIENT_NAME=<listener-ubid>.control.wal-listener.ubicloud.internal
   export WAL_LISTENER_MAX_RETAINED_BYTES=$((10 * 1024 * 1024 * 1024))
@@ -108,14 +108,14 @@ verifies the primary's server cert:
 
 | Server cert | `PGSSLROOTCERT` | `PGSSLMODE` | Checks |
 |---|---|---|---|
-| Signed by the resource's internal CA | the internal CA in `server-ca.crt` | `verify-full` | chain + `WAL_LISTENER_PRIMARY_SERVER_NAME` |
-| Internal CA, no expected name (older deployments) | the internal CA in `server-ca.crt` | `verify-ca` | chain only |
+| Signed by the resource's internal CA | the internal CA in `replication-server.ca` | `verify-full` | chain + `WAL_LISTENER_PRIMARY_SERVER_NAME` |
+| Internal CA, no expected name (older deployments) | the internal CA in `replication-server.ca` | `verify-ca` | chain only |
 
-`server-ca.crt` must hold the CA(s) the primary's server cert chains to; the container never
+`replication-server.ca` must hold the CA(s) the primary's server cert chains to; the container never
 falls back to system or bundled public roots. The file may hold several PEM certs, and a
 server cert that chains to any of them is accepted; ubicloud writes a 2-root bundle per
 resource (current and next CA) so a CA rotation overlaps. Publicly signed primaries (a public CA
-bundle in `server-ca.crt`) are planned; they will need the expected name, since under
+bundle in `replication-server.ca`) are planned; they will need the expected name, since under
 verify-ca any cert from the public CAs would pass.
 
 `WAL_LISTENER_PRIMARY_SERVER_NAME` is the DNS name the cert must carry. A wildcard SAN
@@ -131,9 +131,24 @@ Plaintext or an unverified server cert is opt-in only. At startup the listener r
 and `require` without `PGSSLROOTCERT`, unless `WAL_LISTENER_PG_INSECURE=1`; see
 [Dev/test-only flags](#devtest-only-flags).
 
-The container entrypoint always sets `PGSSLROOTCERT=/etc/walg/tls/server-ca.crt` and exits
-if that file is missing or empty. With `WAL_LISTENER_PRIMARY_SERVER_NAME` it uses
+The container entrypoint always sets `PGSSLROOTCERT=/etc/walg/tls/replication-server.ca` and
+exits if that file is missing or empty. With `WAL_LISTENER_PRIMARY_SERVER_NAME` it uses
 verify-full, without it verify-ca, and it logs the mode and trust root it chose.
+
+### Mounted TLS files
+
+The container reads these from `/etc/walg/tls` (a K8s Secret). It reads only these names;
+the older `client.crt` / `client.key` / `server-ca.crt` / `client-ca.crt` are not read.
+
+| File | Used as | Required |
+|---|---|---|
+| `replication-client.crt` / `replication-client.key` | `PGSSLCERT` / `PGSSLKEY`: the identity presented to the primary | yes (entrypoint exits) |
+| `replication-server.ca` | `PGSSLROOTCERT`: the CA(s) the primary's server cert chains to | yes, non-empty (entrypoint exits) |
+| `control-server.crt` / `control-server.key` | `WAL_LISTENER_CONTROL_TLS_CERT` / `_TLS_KEY` | with control mTLS |
+| `control-client.ca` | `WAL_LISTENER_CONTROL_CLIENT_CA` | with control mTLS |
+
+The control paths come in through their env vars, so their file names are whatever the
+operator renders; the names above are the convention.
 
 ## Control API
 

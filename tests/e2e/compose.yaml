@@ -120,10 +120,10 @@ services:
       - -c
       - |
         set -e
-        cp /seed/repl.crt    /etc/walg/tls/client.crt
-        cp /seed/repl.key    /etc/walg/tls/client.key
-        cp /seed/ca.crt      /etc/walg/tls/server-ca.crt
-        cp /seed/ca.crt      /etc/walg/tls/ca.crt
+        cp /seed/repl.crt    /etc/walg/tls/replication-client.crt
+        cp /seed/repl.key    /etc/walg/tls/replication-client.key
+        cp /seed/ca.crt      /etc/walg/tls/replication-server.ca
+        cp /seed/ca.crt      /etc/walg/tls/control-client.ca
         cp /seed/control.crt /etc/walg/tls/control.crt
         cp /seed/control.key /etc/walg/tls/control.key
         chown -R 10001:10001 /etc/walg/tls
@@ -153,7 +153,7 @@ services:
       WAL_LISTENER_CONTROL_PORT: "8444"
       WAL_LISTENER_CONTROL_TLS_CERT: /etc/walg/tls/control.crt
       WAL_LISTENER_CONTROL_TLS_KEY: /etc/walg/tls/control.key
-      WAL_LISTENER_CONTROL_CLIENT_CA: /etc/walg/tls/ca.crt
+      WAL_LISTENER_CONTROL_CLIENT_CA: /etc/walg/tls/control-client.ca
       WAL_LISTENER_CONTROL_CLIENT_NAME: e2e.control.wal-listener.ubicloud.internal
       # Admin API: plain HTTP, read-only, separate port from the mTLS control API.
       WAL_LISTENER_ADMIN_API_PORT: "8445"
