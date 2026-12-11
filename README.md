@@ -185,7 +185,17 @@ development and tests only. Each logs a warning at startup. Only the value `1` c
 
 ## Admin API
 
-Plain HTTP on `WAL_LISTENER_ADMIN_API_PORT`, only when it is set:
+Plain HTTP on `WAL_LISTENER_ADMIN_API_PORT`, only when it is set. The same routes are also
+served over mTLS on `WAL_LISTENER_ADMIN_TLS_PORT` when all five admin TLS vars are set; a
+partial set logs a warning and leaves the mTLS port off:
+
+```sh
+export WAL_LISTENER_ADMIN_TLS_PORT=8446
+export WAL_LISTENER_ADMIN_TLS_CERT=/etc/walg/admin-tls/tls.crt WAL_LISTENER_ADMIN_TLS_KEY=/etc/walg/admin-tls/tls.key
+export WAL_LISTENER_ADMIN_CLIENT_CA=/etc/walg/admin-tls/ca.crt
+# DNS SAN the caller's client cert must carry:
+export WAL_LISTENER_ADMIN_CLIENT_NAME=operator.wal-listener.svc
+```
 
 - `GET /metrics` — Prometheus metrics: fsynced LSN, archived LSN, time as sole acker, back-pressure, stream heartbeat age, WAL fsync count and total fsync time.
 - `GET /validate-shutdown` — whether the receiver may be stopped or moved now; refuses while it is the only synchronous acker or holds WAL not yet archived.
