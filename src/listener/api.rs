@@ -6,12 +6,12 @@
 //! This module owns the generic server orchestration — bind/accept, the per-
 //! connection HTTP/1 driver, and the optional mTLS wrap. The two concerns it
 //! delegates:
-//! - [`tls`] — the control-server TLS config, PEM loaders, and the client-CN
-//!   pinning verifier ([`tls::control_tls_from_env`]).
+//! - [`tls`] — the control-server TLS config and PEM loaders
+//!   ([`tls::control_tls_from_env`]).
 //! - [`routes`] — request routing, the `/v1/*` handlers, and their request types.
 //!
-//! **Security:** mTLS with client-CN pinning and hot-reloaded cert material; see
-//! the [`tls`] module docs. Fail-closed: with the control-TLS env unset the process
+//! **Security:** mTLS against a dedicated control CA, read once at startup; see the
+//! [`tls`] module docs. Fail-closed: with the control-TLS env unset the process
 //! refuses to start unless `WAL_LISTENER_CONTROL_INSECURE=1` asks for plain HTTP.
 
 mod routes;

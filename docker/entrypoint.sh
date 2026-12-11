@@ -39,8 +39,9 @@
 #     explicitly by the control plane. There is no system-roots fallback.
 #   Control-API mTLS (required unless WAL_LISTENER_CONTROL_INSECURE=1): the control
 #     server cert/key + client CA. Consumed directly by the binary via
-#     WAL_LISTENER_CONTROL_TLS_CERT/_TLS_KEY/_CLIENT_CA/_CLIENT_CN — not by this
-#     script — and hot-reloaded when the Secret is rewritten.
+#     WAL_LISTENER_CONTROL_TLS_CERT/_TLS_KEY/_CLIENT_CA — not by this script — and
+#     read once at startup (rotation restarts the pod). _CLIENT_CN is deprecated and
+#     ignored.
 
 set -euo pipefail
 

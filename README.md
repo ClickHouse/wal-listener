@@ -81,14 +81,13 @@ environment — there are no positional arguments. Run these steps:
   ```
 - **Secure the control API, set the retention budget, log level and admin API.** The control
   API always listens on `WAL_LISTENER_CONTROL_PORT` (default 8444) and requires mTLS: without
-  `WAL_LISTENER_CONTROL_TLS_CERT` / `_TLS_KEY` / `_CLIENT_CA` / `_CLIENT_CN` the listener
+  `WAL_LISTENER_CONTROL_TLS_CERT` / `_TLS_KEY` / `_CLIENT_CA` the listener
   exits at startup, as it does on any control TLS error. `WAL_LISTENER_CONTROL_INSECURE=1`
   serves plain, unauthenticated HTTP instead, for local testing only:
   ```sh
   export WAL_LISTENER_CONTROL_PORT=8444
   export WAL_LISTENER_CONTROL_TLS_CERT=/etc/walg/tls/control.crt WAL_LISTENER_CONTROL_TLS_KEY=/etc/walg/tls/control.key
-  export WAL_LISTENER_CONTROL_CLIENT_CA=/etc/walg/tls/client-ca.crt
-  export WAL_LISTENER_CONTROL_CLIENT_CN=my-control-plane   # pinned client-cert CN (required with mTLS)
+  export WAL_LISTENER_CONTROL_CLIENT_CA=/etc/walg/tls/client-ca.crt   # dedicated control CA
   export WAL_LISTENER_MAX_RETAINED_BYTES=$((10 * 1024 * 1024 * 1024))
   export WAL_LISTENER_TCP_USER_TIMEOUT_SECS=15   # a silent primary ends the stream after this
   export WAL_LISTENER_STAMP_DELAY_SECS=30        # stamp this long after the stream ends
@@ -136,10 +135,15 @@ verify-full, without it verify-ca, and it logs the mode and trust root it chose.
 ## Control API
 
 Port `WAL_LISTENER_CONTROL_PORT` (default 8444), mTLS. The client cert must chain to
-`WAL_LISTENER_CONTROL_CLIENT_CA` and carry the Subject CN `WAL_LISTENER_CONTROL_CLIENT_CN`.
-The server cert/key and the client CA are re-read when their files change (checked at most
-every 5 s, on the next handshake), so rotating the mounted K8s Secret needs no restart. A
-reload that fails keeps the last good files and logs a warning.
+`WAL_LISTENER_CONTROL_CLIENT_CA` and carry the clientAuth EKU.
+
+- **Identity = the CA.** `WAL_LISTENER_CONTROL_CLIENT_CA` must be a dedicated
+  per-listener control CA that only the control plane holds; any cert it issues is the
+  control plane, whatever its CN. Do not point it at a CA that signs anything else.
+- **`WAL_LISTENER_CONTROL_CLIENT_CN` is deprecated and ignored.** If it is still set, the
+  listener logs that once and starts normally.
+- **Rotation = pod restart.** The cert, key and client CA are read once at startup. To
+  rotate them, rewrite the Secret and restart the listener.
 
 - `GET /v1/status` — `lastAcceptedLsn` (the highest LSN the receiver vouches for) and the primary it streams from.
 - `POST /v1/upload` `{"fromLsn", "toLsn"}` — upload retained WAL up to `toLsn` to the tail folder; `409` if `toLsn` is past what the receiver holds.
