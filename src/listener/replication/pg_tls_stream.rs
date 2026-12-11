@@ -351,6 +351,34 @@ mod tests {
         assert!(handshake(&ca, port, Some("b.a.x.example")).is_err());
     }
 
+    /// `server-ca.crt` may be a bundle (e.g. a public CA bundle): a server cert that
+    /// chains to a cert other than the first one in the file is trusted.
+    #[test]
+    fn verify_full_trusts_any_cert_in_a_multi_pem_root_bundle() {
+        let first = gen_ca();
+        let second = gen_ca();
+        let mut bundle = tempfile::NamedTempFile::new().unwrap();
+        bundle
+            .write_all(format!("{}{}", first.cert.pem(), second.cert.pem()).as_bytes())
+            .unwrap();
+        let second = Ca {
+            file: bundle,
+            ..second
+        };
+        let port = fake_pg(&second, &["pg.abc.private.example"]);
+        handshake(&second, port, Some("pg.abc.private.example"))
+            .expect("a cert chaining to the 2nd PEM in the root file is accepted");
+
+        // Still a real chain check: a CA outside the bundle is not trusted.
+        let outsider = gen_ca();
+        let port = fake_pg(&outsider, &["pg.abc.private.example"]);
+        let in_bundle = Ca {
+            file: second.file,
+            ..outsider
+        };
+        assert!(handshake(&in_bundle, port, Some("pg.abc.private.example")).is_err());
+    }
+
     /// The reason the expected name exists: a DNS-named cert does not cover the
     /// IP the listener dials, so verify-full on the dial host alone fails.
     #[test]

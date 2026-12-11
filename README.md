@@ -107,9 +107,14 @@ verifies the primary's server cert:
 
 | Server cert | `PGSSLROOTCERT` | `PGSSLMODE` | Checks |
 |---|---|---|---|
-| Signed by the resource's internal CA | the CA file | `verify-full` | chain + `WAL_LISTENER_PRIMARY_SERVER_NAME` |
-| Publicly signed (ACME) | `system` (bundled public roots; forces verify-full) | any | chain + `WAL_LISTENER_PRIMARY_SERVER_NAME` |
-| Internal CA, no expected name (older deployments) | the CA file | `verify-ca` | chain only |
+| Signed by the resource's internal CA | the internal CA in `server-ca.crt` | `verify-full` | chain + `WAL_LISTENER_PRIMARY_SERVER_NAME` |
+| Publicly signed (ACME) | an explicit public CA bundle in `server-ca.crt` | `verify-full` | chain + `WAL_LISTENER_PRIMARY_SERVER_NAME` |
+| Internal CA, no expected name (older deployments) | the internal CA in `server-ca.crt` | `verify-ca` | chain only |
+
+The trust root is always a file the control plane writes; the container never falls back to
+system or bundled public roots. The file may hold several PEM certs, and a server cert that
+chains to any of them is accepted. A publicly signed cert needs the expected name: under
+verify-ca any cert from the public CAs would pass.
 
 `WAL_LISTENER_PRIMARY_SERVER_NAME` is the DNS name the cert must carry. A wildcard SAN
 covers it, e.g. `*.<ubid>.private.<suffix>` covers `pg.<ubid>.private.<suffix>`. The
@@ -124,10 +129,9 @@ Plaintext or an unverified server cert is opt-in only. At startup the listener r
 and `require` without `PGSSLROOTCERT`, unless `WAL_LISTENER_PG_INSECURE=1`; see
 [Dev/test-only flags](#devtest-only-flags).
 
-The container entrypoint picks the mode from what is mounted: a non-empty
-`/etc/walg/tls/server-ca.crt` is the trust root, otherwise `PGSSLROOTCERT=system`; with
-`WAL_LISTENER_PRIMARY_SERVER_NAME` it uses verify-full, without it verify-ca, and it refuses
-to start with public roots and no name. It logs the mode and trust root it chose.
+The container entrypoint always sets `PGSSLROOTCERT=/etc/walg/tls/server-ca.crt` and exits
+if that file is missing or empty. With `WAL_LISTENER_PRIMARY_SERVER_NAME` it uses
+verify-full, without it verify-ca, and it logs the mode and trust root it chose.
 
 ## Control API
 

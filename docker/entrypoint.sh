@@ -19,8 +19,8 @@
 #   WAL_LISTENER_PARTIAL_DIR (/var/lib/walg/partials),
 #   WAL_LISTENER_MAX_RETAINED_BYTES (10 GiB; the back-pressure budget),
 #   WAL_LISTENER_PRIMARY_SERVER_NAME — the DNS name the primary's server cert must
-#     carry (wildcard SANs match); turns on verify-full. Required when server-ca.crt
-#     is absent (publicly signed cert); otherwise verify-ca is kept and logged.
+#     carry (wildcard SANs match); turns on verify-full. Without it verify-ca
+#     (chain only) is kept and logged.
 #   WAL_LISTENER_CONTROL_PORT (8444),
 #   WAL_LISTENER_CONTROL_INSECURE=1 — serve the control API in the clear (tests only;
 #     without it the binary refuses to start unless control mTLS is configured),
@@ -33,8 +33,10 @@
 # Mounted (ro) under /etc/walg/tls (from a K8s Secret):
 #   Replication mTLS (required; checked below): client.crt, client.key — the identity
 #     the receiver presents to stream from the primary (-> PGSSLCERT/PGSSLKEY).
-#   server-ca.crt (optional): the primary's internal server CA (-> PGSSLROOTCERT).
-#     Missing or empty means a publicly signed server cert: PGSSLROOTCERT=system.
+#   server-ca.crt (required, non-empty): the CA bundle the primary's server cert
+#     chains to (-> PGSSLROOTCERT). One or more PEM certs: the resource's internal CA,
+#     or for a publicly signed (ACME) server cert the public CA bundle, written there
+#     explicitly by the control plane. There is no system-roots fallback.
 #   Control-API mTLS (required unless WAL_LISTENER_CONTROL_INSECURE=1): the control
 #     server cert/key + client CA. Consumed directly by the binary via
 #     WAL_LISTENER_CONTROL_TLS_CERT/_TLS_KEY/_CLIENT_CA/_CLIENT_CN — not by this
@@ -63,30 +65,21 @@ export PGDATABASE="${WAL_LISTENER_PRIMARY_DB:-postgres}"
 export PGSSLCERT=/etc/walg/tls/client.crt
 export PGSSLKEY=/etc/walg/tls/client.key
 
-# Trust root for the primary's server cert. A non-empty server-ca.crt is the
-# resource's internal CA; without one the server cert is publicly signed (ACME), so
-# trust the bundled public roots — PGSSLROOTCERT=system, which also forces verify-full.
+# Trust root for the primary's server cert: always the mounted bundle, never the
+# system roots. A missing or empty file is a broken Secret, not a public-cert signal.
 SERVER_CA=/etc/walg/tls/server-ca.crt
-if [ -s "$SERVER_CA" ]; then
-  export PGSSLROOTCERT="$SERVER_CA"
-  trust="internal CA $SERVER_CA"
-else
-  export PGSSLROOTCERT=system
-  trust="public roots (no $SERVER_CA)"
-fi
+[ -s "$SERVER_CA" ] || die "expected a non-empty CA bundle at $SERVER_CA (the CA(s) the primary's server cert chains to; mount it from a K8s Secret)"
+export PGSSLROOTCERT="$SERVER_CA"
 
 # Server-name check. WAL_LISTENER_PRIMARY_SERVER_NAME is the DNS name the server
 # cert must carry (a wildcard SAN may cover it); the dial host stays PGHOST, usually
-# an IP. Without it, keep verify-ca (chain only) for older deployments — unless the
-# trust root is public, where a chain check alone would trust any public cert.
+# an IP. Without it, keep verify-ca (chain only) for older deployments.
 if [ -n "${WAL_LISTENER_PRIMARY_SERVER_NAME:-}" ]; then
   export PGSSLMODE=verify-full
-  log "pg tls: verify-full name=$WAL_LISTENER_PRIMARY_SERVER_NAME trust=$trust"
-elif [ "$PGSSLROOTCERT" = system ]; then
-  die "WAL_LISTENER_PRIMARY_SERVER_NAME is required when $SERVER_CA is absent (publicly signed server cert)"
+  log "pg tls: verify-full name=$WAL_LISTENER_PRIMARY_SERVER_NAME trust=$SERVER_CA"
 else
   export PGSSLMODE=verify-ca
-  log "pg tls: verify-ca (chain only; set WAL_LISTENER_PRIMARY_SERVER_NAME for verify-full) trust=$trust"
+  log "pg tls: verify-ca (chain only; set WAL_LISTENER_PRIMARY_SERVER_NAME for verify-full) trust=$SERVER_CA"
 fi
 
 # wal-listener reads WAL_LISTENER_PARTIAL_DIR (inherited from the env); 
