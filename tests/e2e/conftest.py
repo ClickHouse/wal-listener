@@ -363,7 +363,7 @@ class _MtlsAdapter(HTTPAdapter):
 
 
 class Control:
-    """The receiver's mTLS control API, reached with the pinned client cert."""
+    """The receiver's mTLS control API, reached with the control-plane client cert."""
 
     def __init__(self, base_url, session):
         """`base_url` is a callable, not a string: the receiver's address is resolved
@@ -384,7 +384,7 @@ class Control:
 @pytest.fixture
 def control(stack):
     """The receiver's control API over mTLS — every test that touches it uses the
-    pinned `wal-listener-cp` client cert."""
+    `cp` client cert (carrying the pinned DNS SAN)."""
     out = CERT_DIR / "out"
     session = requests.Session()
     session.mount(
@@ -404,9 +404,9 @@ def admin(stack):
 
 @pytest.fixture
 def mtls_control(stack):
-    """Factory for control-API clients presenting a chosen identity, for the CN-pinning
-    negatives. `mtls_control("cp")` is the pinned identity (accepted); `mtls_control("repl")`
-    is a valid-CA cert with the wrong CN; `mtls_control(None)` presents no client cert."""
+    """Factory for control-API clients presenting a chosen identity, for the mTLS
+    negatives. `mtls_control("cp")` carries the pinned SAN (accepted); `mtls_control("repl")`
+    is a same-CA clientAuth cert without it; `mtls_control(None)` presents no client cert."""
     out = CERT_DIR / "out"
 
     def make(cert_stem):

@@ -58,9 +58,12 @@ environment — there are no positional arguments. Run these steps:
 - **Configure the primary connection** (libpq vars, read directly by the binary):
   ```sh
   export PGHOST=primary.example.com PGPORT=5432 PGUSER=repl PGDATABASE=postgres
-  export PGSSLMODE=verify-ca PGSSLROOTCERT=/etc/walg/tls/server-ca.crt
-  export PGSSLCERT=/etc/walg/tls/client.crt PGSSLKEY=/etc/walg/tls/client.key
+  export PGSSLMODE=verify-full PGSSLROOTCERT=/etc/walg/tls/pgssl-server.ca
+  export PGSSLCERT=/etc/walg/tls/pgssl-client.crt PGSSLKEY=/etc/walg/tls/pgssl-client.key
+  # The DNS name the primary's server cert must carry, when PGHOST is an IP:
+  export WAL_LISTENER_PRIMARY_SERVER_NAME=pg.abc.private.example.com
   ```
+  See [Primary TLS](#primary-tls) for the verification modes.
 - **Configure the slot + local partials dir** (the receiver joins the quorum as
   `WAL_LISTENER_APPLICATION_NAME` — optional, defaults to the slot — which must appear in
   `synchronous_standby_names`):
@@ -77,14 +80,16 @@ environment — there are no positional arguments. Run these steps:
   export GOOGLE_APPLICATION_CREDENTIALS=
   ```
 - **Secure the control API, set the retention budget, log level and admin API.** The control
-  API always listens on `WAL_LISTENER_CONTROL_PORT` (default 8444); without the three
-  `WAL_LISTENER_CONTROL_TLS_*` / `_CLIENT_CA` vars it serves **plain, unauthenticated HTTP**,
-  so set them outside local testing:
+  API always listens on `WAL_LISTENER_CONTROL_PORT` (default 8444) and requires mTLS: without
+  `WAL_LISTENER_CONTROL_TLS_CERT` / `_TLS_KEY` / `_CLIENT_CA` / `_CLIENT_NAME` the listener
+  exits at startup, as it does on any control TLS error. `WAL_LISTENER_CONTROL_INSECURE=1`
+  serves plain, unauthenticated HTTP instead, for local testing only:
   ```sh
   export WAL_LISTENER_CONTROL_PORT=8444
-  export WAL_LISTENER_CONTROL_TLS_CERT=/etc/walg/tls/control.crt WAL_LISTENER_CONTROL_TLS_KEY=/etc/walg/tls/control.key
-  export WAL_LISTENER_CONTROL_CLIENT_CA=/etc/walg/tls/client-ca.crt
-  export WAL_LISTENER_CONTROL_CLIENT_CN=my-control-plane   # pinned client-cert CN (required with mTLS)
+  export WAL_LISTENER_CONTROL_TLS_CERT=/etc/walg/tls/control-server.crt WAL_LISTENER_CONTROL_TLS_KEY=/etc/walg/tls/control-server.key
+  export WAL_LISTENER_CONTROL_CLIENT_CA=/etc/walg/tls/control-client.ca
+  # DNS SAN the control plane's client cert must carry (required with mTLS):
+  export WAL_LISTENER_CONTROL_CLIENT_NAME=<listener-ubid>.control.wal-listener.ubicloud.internal
   export WAL_LISTENER_MAX_RETAINED_BYTES=$((10 * 1024 * 1024 * 1024))
   export WAL_LISTENER_TCP_USER_TIMEOUT_SECS=15   # a silent primary ends the stream after this
   export WAL_LISTENER_STAMP_DELAY_SECS=30        # stamp this long after the stream ends
@@ -96,13 +101,87 @@ environment — there are no positional arguments. Run these steps:
   wal-listener
   ```
 
+## Primary TLS
+
+The listener streams from the primary over mTLS, presenting `PGSSLCERT`/`PGSSLKEY`. How it
+verifies the primary's server cert:
+
+| Server cert | `PGSSLROOTCERT` | `PGSSLMODE` | Checks |
+|---|---|---|---|
+| Signed by the resource's internal CA | the internal CA file | `verify-full` | chain + `WAL_LISTENER_PRIMARY_SERVER_NAME` |
+| Internal CA, no expected name (older deployments) | the internal CA file | `verify-ca` | chain only |
+
+The `PGSSLROOTCERT` file must hold the CA(s) the primary's server cert chains to; the container never
+falls back to system or bundled public roots. The file may hold several PEM certs, and a
+server cert that chains to any of them is accepted; ubicloud writes a 2-root bundle per
+resource (current and next CA) so a CA rotation overlaps. Publicly signed primaries (a public CA
+bundle in that file) are planned; they will need the expected name, since under
+verify-ca any cert from the public CAs would pass.
+
+`WAL_LISTENER_PRIMARY_SERVER_NAME` is the DNS name the cert must carry. A wildcard SAN
+covers it, e.g. `*.<ubid>.private.<suffix>` covers `pg.<ubid>.private.<suffix>`. The
+listener still dials `PGHOST` (usually an IP); only the TLS check uses the name. It is fixed
+for the listener's life, so `POST /v1/connect` after a failover changes the dial host and
+keeps the expected name. Without it, verify-full checks the dial host itself, which a
+DNS-named cert does not cover when `PGHOST` is an IP. Setting it under `verify-ca` logs a
+warning, since verify-ca never checks names.
+
+Plaintext or an unverified server cert is opt-in only. At startup the listener refuses
+`PGSSLMODE=disable`, `allow`, `prefer` (also walrus's default when `PGSSLMODE` is unset)
+and `require` without `PGSSLROOTCERT`, unless `WAL_LISTENER_PG_INSECURE=1`; see
+[Dev/test-only flags](#devtest-only-flags).
+
+The container entrypoint requires `PGSSLCERT`, `PGSSLKEY` and `PGSSLROOTCERT` from the
+environment and exits, naming the variable, if one is unset or its file is unreadable, or
+if the root CA file is empty. With `WAL_LISTENER_PRIMARY_SERVER_NAME` it uses verify-full,
+without it verify-ca, and it logs the mode and trust root it chose.
+
+### TLS file paths
+
+All file paths come from the environment; the operator sets them, and the image hardcodes
+none. The default layout the operator uses, for example, mounts a K8s Secret at
+`/etc/walg/tls`:
+
+| Env var | Default path (operator) | Holds | Required |
+|---|---|---|---|
+| `PGSSLCERT` / `PGSSLKEY` | `/etc/walg/tls/pgssl-client.crt` / `.key` | the replication client identity presented to the primary | yes, readable (entrypoint exits) |
+| `PGSSLROOTCERT` | `/etc/walg/tls/pgssl-server.ca` | the CA(s) the primary's server cert chains to | yes, readable and non-empty (entrypoint exits) |
+| `WAL_LISTENER_CONTROL_TLS_CERT` / `_TLS_KEY` | `/etc/walg/tls/control-server.crt` / `.key` | the control API's server cert/key | with control mTLS |
+| `WAL_LISTENER_CONTROL_CLIENT_CA` | `/etc/walg/tls/control-client.ca` | the CA the control plane's client cert chains to | with control mTLS |
+
 ## Control API
 
-Port `WAL_LISTENER_CONTROL_PORT` (default 8444):
+Port `WAL_LISTENER_CONTROL_PORT` (default 8444), mTLS. The client cert must chain to
+`WAL_LISTENER_CONTROL_CLIENT_CA`, carry the clientAuth EKU, and carry a DNS SAN matching
+`WAL_LISTENER_CONTROL_CLIENT_NAME`.
+
+- **Identity = a DNS SAN pin over the resource client CA.** The client CA is the
+  resource's client CA, which also signs replication and customer client certs, so
+  chaining to it is not enough. Right after the handshake, before any HTTP, the listener
+  checks the client cert's DNS SANs against `WAL_LISTENER_CONTROL_CLIENT_NAME` (e.g.
+  `<listener-ubid>.control.wal-listener.ubicloud.internal`) and closes the connection on a
+  mismatch. The Subject CN is never consulted. `WAL_LISTENER_CONTROL_CLIENT_NAME` is
+  required whenever control mTLS is on; a missing or non-DNS value stops startup.
+- **`WAL_LISTENER_CONTROL_CLIENT_CN` is deprecated and ignored.** If it is still set, the
+  listener logs that once and starts normally.
+- **Rotation = pod restart.** The cert, key and client CA are read once at startup. To
+  rotate them, rewrite the Secret and restart the listener.
 
 - `GET /v1/status` — `lastAcceptedLsn` (the highest LSN the receiver vouches for) and the primary it streams from.
 - `POST /v1/upload` `{"fromLsn", "toLsn"}` — upload retained WAL up to `toLsn` to the tail folder; `409` if `toLsn` is past what the receiver holds.
 - `POST /v1/connect` `{"host", "port"}` — stream from a new primary after promotion, without a restart.
+
+## Dev/test-only flags
+
+Every connection is encrypted and verified by default; these turn that off, for local
+development and tests only. Each logs a warning at startup. Only the value `1` counts.
+
+- `WAL_LISTENER_CONTROL_INSECURE=1` — serve the control API over plain, unauthenticated
+  HTTP when no control TLS is configured. Without it the listener exits.
+- `WAL_LISTENER_PG_INSECURE=1` — allow a primary connection that may be unencrypted or
+  unverified (`PGSSLMODE` unset, `disable`, `allow`, `prefer`, or `require` without
+  `PGSSLROOTCERT`), for both the replication stream and the status queries. Without it
+  the listener exits.
 
 ## Admin API
 

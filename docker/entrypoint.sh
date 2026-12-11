@@ -7,6 +7,12 @@
 #
 # ENV (required):
 #   WAL_LISTENER_PRIMARY_HOST, WAL_LISTENER_PRIMARY_USER, WAL_LISTENER_SLOT_NAME
+#   PGSSLCERT, PGSSLKEY — paths to the replication client cert/key the receiver
+#     presents to the primary (must be readable).
+#   PGSSLROOTCERT — path to the CA(s) the primary's server cert chains to (readable,
+#     non-empty): one or more PEM certs; ubicloud writes a 2-root bundle per resource
+#     so a CA rotation overlaps. No system-roots fallback; publicly signed primaries
+#     (a public CA bundle) are planned.
 #   Exactly one of WALG_S3_PREFIX / WALG_GS_PREFIX — the receiver's archive +
 #     dr-tail storage (enforced below).
 #   S3 auth: AWS_REGION + either AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY or an
@@ -18,17 +24,24 @@
 #   WAL_LISTENER_APPLICATION_NAME (defaults to the slot name),
 #   WAL_LISTENER_PARTIAL_DIR (/var/lib/walg/partials),
 #   WAL_LISTENER_MAX_RETAINED_BYTES (10 GiB; the back-pressure budget),
+#   WAL_LISTENER_PRIMARY_SERVER_NAME — the DNS name the primary's server cert must
+#     carry (wildcard SANs match); turns on verify-full. Without it verify-ca
+#     (chain only) is kept and logged.
 #   WAL_LISTENER_CONTROL_PORT (8444),
+#   WAL_LISTENER_CONTROL_INSECURE=1 — serve the control API in the clear (tests only;
+#     without it the binary refuses to start unless control mTLS is configured),
+#   WAL_LISTENER_PG_INSECURE=1 — passed through to the binary (tests only); unused
+#     here, since this script always sets verify-ca or verify-full,
 #   WALG_LOG_LEVEL (NORMAL),
 #   AWS_ENDPOINT / AWS_S3_FORCE_PATH_STYLE (non-AWS S3; read by walrus directly),
 #   WALG_GS_ENDPOINT (fake-gcs-server; read by walrus directly).
 #
-# Mounted (ro) under /etc/walg/tls (from a K8s Secret):
-#   Replication mTLS (required; checked below): client.crt, client.key, server-ca.crt —
-#     the identity the receiver presents to stream from the primary (-> PGSSL*).
-#   Control-API mTLS (optional): the control server cert/key + client CA. Consumed
-#     directly by the binary via WAL_LISTENER_CONTROL_TLS_CERT/_TLS_KEY/_CLIENT_CA/
-#     _CLIENT_CN — not by this script.
+# TLS file paths all come from the env (the operator renders them); this image
+# hardcodes none. Control-API mTLS (required unless WAL_LISTENER_CONTROL_INSECURE=1)
+#   is consumed directly by the binary via WAL_LISTENER_CONTROL_TLS_CERT/_TLS_KEY/
+#   _CLIENT_CA, plus _CLIENT_NAME (the DNS SAN the control plane's client cert must
+#   carry) — not by this script — and read once at startup (rotation restarts the
+#   pod). _CLIENT_CN is deprecated and ignored.
 
 set -euo pipefail
 
@@ -36,25 +49,35 @@ die() { echo "wal-listener-entrypoint: ERROR: $*" >&2; exit 1; }
 log() { echo "wal-listener-entrypoint: $*"; }
 
 # 1) Required env
-for var in WAL_LISTENER_PRIMARY_HOST WAL_LISTENER_PRIMARY_USER WAL_LISTENER_SLOT_NAME; do
+for var in WAL_LISTENER_PRIMARY_HOST WAL_LISTENER_PRIMARY_USER WAL_LISTENER_SLOT_NAME \
+           PGSSLCERT PGSSLKEY PGSSLROOTCERT; do
   [ -n "${!var:-}" ] || die "$var is required"
 done
 
-# 2) Required certs
-for f in /etc/walg/tls/client.crt /etc/walg/tls/client.key \
-         /etc/walg/tls/server-ca.crt; do
-  [ -r "$f" ] || die "expected mounted secret at $f (mount it from a K8s Secret)"
+# 2) Replication TLS files: the client identity must be readable; the trust root must
+# also be non-empty — it is never replaced by the system roots.
+for var in PGSSLCERT PGSSLKEY PGSSLROOTCERT; do
+  [ -r "${!var}" ] || die "$var=${!var} is not a readable file"
 done
+[ -s "$PGSSLROOTCERT" ] || die "PGSSLROOTCERT=$PGSSLROOTCERT is empty (it must hold the CA(s) the primary's server cert chains to)"
 
 # 3) Map the WAL_LISTENER_PRIMARY_* env onto libpq + walrus vars
 export PGHOST="$WAL_LISTENER_PRIMARY_HOST"
 export PGPORT="${WAL_LISTENER_PRIMARY_PORT:-5432}"
 export PGUSER="$WAL_LISTENER_PRIMARY_USER"
 export PGDATABASE="${WAL_LISTENER_PRIMARY_DB:-postgres}"
-export PGSSLMODE=verify-ca
-export PGSSLCERT=/etc/walg/tls/client.crt
-export PGSSLKEY=/etc/walg/tls/client.key
-export PGSSLROOTCERT=/etc/walg/tls/server-ca.crt
+export PGSSLCERT PGSSLKEY PGSSLROOTCERT
+
+# Server-name check. WAL_LISTENER_PRIMARY_SERVER_NAME is the DNS name the server
+# cert must carry (a wildcard SAN may cover it); the dial host stays PGHOST, usually
+# an IP. Without it, keep verify-ca (chain only) for older deployments.
+if [ -n "${WAL_LISTENER_PRIMARY_SERVER_NAME:-}" ]; then
+  export PGSSLMODE=verify-full
+  log "pg tls: verify-full name=$WAL_LISTENER_PRIMARY_SERVER_NAME trust=$PGSSLROOTCERT"
+else
+  export PGSSLMODE=verify-ca
+  log "pg tls: verify-ca (chain only; set WAL_LISTENER_PRIMARY_SERVER_NAME for verify-full) trust=$PGSSLROOTCERT"
+fi
 
 # wal-listener reads WAL_LISTENER_PARTIAL_DIR (inherited from the env); 
 PARTIAL_DIR="${WAL_LISTENER_PARTIAL_DIR:-/var/lib/walg/partials}"

@@ -27,5 +27,6 @@ mod query;
 mod stream;
 
 pub(crate) use conn::SyncReplicationConn;
+pub(crate) use pg_tls_stream::{PG_INSECURE_ENV, check_pg_tls, primary_server_name};
 pub(crate) use processor::{ProcessorConfig, WalProcessor};
 pub(crate) use stream::{STATUS_UPDATE_INTERVAL, WalEvent, WalRecv};

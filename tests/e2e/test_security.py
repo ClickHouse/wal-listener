@@ -1,6 +1,7 @@
-"""Control-API mTLS negatives — the receiver must refuse any client that isn't the
-pinned `wal-listener-cp` identity. CN pinning + clientAuth are enforced in the TLS
-verifier, so a rejected client surfaces to requests as a connection/SSL error, not an
+"""Control-API mTLS negatives — the receiver must refuse any client whose cert lacks the
+pinned DNS SAN (`WAL_LISTENER_CONTROL_CLIENT_NAME`), even one from the trusted CA. The
+chain + clientAuth checks run in the TLS handshake and the SAN pin right after it, before
+any HTTP, so a rejected client surfaces to requests as a connection/SSL error, not an
 HTTP response. The positive case guards against a false pass (API simply unreachable)."""
 
 from __future__ import annotations
@@ -9,9 +10,9 @@ import pytest
 import requests
 
 
-def test_control_rejects_wrong_client_cn(mtls_control):
-    """A cert signed by the trusted CA but with the wrong CN (repl, `CN=repl`) is
-    refused — CA trust alone is not enough; the CN pin (`wal-listener-cp`) gates it."""
+def test_control_rejects_a_trusted_cert_without_the_pinned_san(mtls_control):
+    """A valid clientAuth cert from the same CA (repl, no matching DNS SAN) is refused:
+    CA trust alone is not enough; the pinned SAN identifies the control plane."""
     wrong = mtls_control("repl")
     with pytest.raises(requests.exceptions.RequestException):
         wrong.get("/v1/status")
@@ -24,8 +25,8 @@ def test_control_rejects_missing_client_cert(mtls_control):
         anon.get("/v1/status")
 
 
-def test_control_accepts_pinned_cn(mtls_control):
-    """Positive control: the pinned `wal-listener-cp` identity is accepted."""
+def test_control_accepts_the_pinned_san(mtls_control):
+    """Positive control: the control plane's cert, carrying the pinned SAN, is accepted."""
     ok = mtls_control("cp")
     r = ok.get("/v1/status")
     assert r.status_code == 200

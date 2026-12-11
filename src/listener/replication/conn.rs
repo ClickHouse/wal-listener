@@ -42,8 +42,11 @@ pub(crate) struct SyncReplicationConn {
 impl SyncReplicationConn {
     /// Replication-mode connection (`replication=true`): connect TCP, negotiate
     /// TLS, send the startup packet, authenticate, and await ReadyForQuery.
+    /// `server_name` is the name the server cert must carry when it is not
+    /// `cfg.host` (dialing by IP); see [`super::pg_tls_stream`].
     pub(crate) fn connect(
         cfg: &PgConfig,
+        server_name: Option<&str>,
         read_timeout: Duration,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] user_timeout: Duration,
         shared_state: Arc<SharedState>,
@@ -64,7 +67,7 @@ impl SyncReplicationConn {
                 tracing::warn!(target = "wal_receive", %addr, "set TCP_USER_TIMEOUT failed: {e}");
             }
         }
-        let (socket, _tls) = maybe_upgrade_sync(raw, &cfg.host, cfg.sslmode, &cfg.tls)
+        let (socket, _tls) = maybe_upgrade_sync(raw, &cfg.host, server_name, cfg.sslmode, &cfg.tls)
             .with_context(|| format!("tls negotiation against {addr}"))?;
         // Disable Nagle so the small status ack every commit blocks on isn't
         // buffered (sole-acker latency), and bound reads so a quiet stream wakes.

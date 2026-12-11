@@ -120,10 +120,10 @@ services:
       - -c
       - |
         set -e
-        cp /seed/repl.crt    /etc/walg/tls/client.crt
-        cp /seed/repl.key    /etc/walg/tls/client.key
-        cp /seed/ca.crt      /etc/walg/tls/server-ca.crt
-        cp /seed/ca.crt      /etc/walg/tls/ca.crt
+        cp /seed/repl.crt    /etc/walg/tls/pgssl-client.crt
+        cp /seed/repl.key    /etc/walg/tls/pgssl-client.key
+        cp /seed/ca.crt      /etc/walg/tls/pgssl-server.ca
+        cp /seed/ca.crt      /etc/walg/tls/control-client.ca
         cp /seed/control.crt /etc/walg/tls/control.crt
         cp /seed/control.key /etc/walg/tls/control.key
         chown -R 10001:10001 /etc/walg/tls
@@ -142,14 +142,23 @@ services:
       <<: *s3-env
       # Primary connection over mTLS.
       WAL_LISTENER_PRIMARY_HOST: primary
+      # verify-full against this SAN. It is per-listener: after a failover the
+      # receiver dials the standby's IP and still expects this name (the shared
+      # e2e server cert carries it).
+      WAL_LISTENER_PRIMARY_SERVER_NAME: primary
       WAL_LISTENER_PRIMARY_USER: repl
+      # Replication TLS paths: the entrypoint hardcodes none (the operator sets them).
+      PGSSLCERT: /etc/walg/tls/pgssl-client.crt
+      PGSSLKEY: /etc/walg/tls/pgssl-client.key
+      PGSSLROOTCERT: /etc/walg/tls/pgssl-server.ca
       WAL_LISTENER_SLOT_NAME: receiver
-      # Control API mTLS (default): serve the control cert and require a client cert.
+      # Control API mTLS (required): serve the control cert and require a client cert
+      # from the shared CA (it also signs repl) carrying the pinned DNS SAN.
       WAL_LISTENER_CONTROL_PORT: "8444"
       WAL_LISTENER_CONTROL_TLS_CERT: /etc/walg/tls/control.crt
       WAL_LISTENER_CONTROL_TLS_KEY: /etc/walg/tls/control.key
-      WAL_LISTENER_CONTROL_CLIENT_CA: /etc/walg/tls/ca.crt
-      WAL_LISTENER_CONTROL_CLIENT_CN: wal-listener-cp
+      WAL_LISTENER_CONTROL_CLIENT_CA: /etc/walg/tls/control-client.ca
+      WAL_LISTENER_CONTROL_CLIENT_NAME: e2e.control.wal-listener.ubicloud.internal
       # Admin API: plain HTTP, read-only, separate port from the mTLS control API.
       WAL_LISTENER_ADMIN_API_PORT: "8445"
       # Small retention budget so the back-pressure / fallback can be tested

@@ -123,6 +123,8 @@ pub(crate) struct WalProcessor {
     applied_target_epoch: AtomicU64,
     tcp_user_timeout: Duration,
     stamp_delay: Duration,
+    /// The name the primary's server cert must carry; kept across re-targets.
+    server_name: Option<String>,
 }
 
 /// Settings fixed at startup. The primary's `PgConfig` stays apart: re-target changes it.
@@ -132,6 +134,8 @@ pub(crate) struct ProcessorConfig {
     pub seg_size: u64,
     pub tcp_user_timeout: Duration,
     pub stamp_delay: Duration,
+    /// `WAL_LISTENER_PRIMARY_SERVER_NAME`: verified in place of the dial host.
+    pub server_name: Option<String>,
 }
 
 impl WalProcessor {
@@ -147,6 +151,7 @@ impl WalProcessor {
             seg_size,
             tcp_user_timeout,
             stamp_delay,
+            server_name,
         } = config;
         let applied_target_epoch =
             AtomicU64::new(shared_state.target_primary_epoch.load(Ordering::Acquire));
@@ -160,6 +165,7 @@ impl WalProcessor {
             applied_target_epoch,
             tcp_user_timeout,
             stamp_delay,
+            server_name,
         }
     }
 
@@ -378,6 +384,7 @@ impl WalProcessor {
         );
         let mut conn = SyncReplicationConn::connect(
             &self.cfg,
+            self.server_name.as_deref(),
             STATUS_UPDATE_INTERVAL,
             self.tcp_user_timeout,
             self.shared_state.clone(),
@@ -694,6 +701,7 @@ mod tests {
             applied_target_epoch: AtomicU64::new(0),
             tcp_user_timeout: Duration::from_secs(15),
             stamp_delay: Duration::from_secs(30),
+            server_name: None,
         }
     }
 
