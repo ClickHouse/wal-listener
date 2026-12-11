@@ -58,8 +58,8 @@ environment — there are no positional arguments. Run these steps:
 - **Configure the primary connection** (libpq vars, read directly by the binary):
   ```sh
   export PGHOST=primary.example.com PGPORT=5432 PGUSER=repl PGDATABASE=postgres
-  export PGSSLMODE=verify-full PGSSLROOTCERT=/etc/walg/tls/replication-server.ca
-  export PGSSLCERT=/etc/walg/tls/replication-client.crt PGSSLKEY=/etc/walg/tls/replication-client.key
+  export PGSSLMODE=verify-full PGSSLROOTCERT=/etc/walg/tls/pgssl-server.ca
+  export PGSSLCERT=/etc/walg/tls/pgssl-client.crt PGSSLKEY=/etc/walg/tls/pgssl-client.key
   # The DNS name the primary's server cert must carry, when PGHOST is an IP:
   export WAL_LISTENER_PRIMARY_SERVER_NAME=pg.abc.private.example.com
   ```
@@ -144,8 +144,8 @@ none. The default layout the operator uses, for example, mounts a K8s Secret at
 
 | Env var | Default path (operator) | Holds | Required |
 |---|---|---|---|
-| `PGSSLCERT` / `PGSSLKEY` | `/etc/walg/tls/replication-client.crt` / `.key` | the replication client identity presented to the primary | yes, readable (entrypoint exits) |
-| `PGSSLROOTCERT` | `/etc/walg/tls/replication-server.ca` | the CA(s) the primary's server cert chains to | yes, readable and non-empty (entrypoint exits) |
+| `PGSSLCERT` / `PGSSLKEY` | `/etc/walg/tls/pgssl-client.crt` / `.key` | the replication client identity presented to the primary | yes, readable (entrypoint exits) |
+| `PGSSLROOTCERT` | `/etc/walg/tls/pgssl-server.ca` | the CA(s) the primary's server cert chains to | yes, readable and non-empty (entrypoint exits) |
 | `WAL_LISTENER_CONTROL_TLS_CERT` / `_TLS_KEY` | `/etc/walg/tls/control-server.crt` / `.key` | the control API's server cert/key | with control mTLS |
 | `WAL_LISTENER_CONTROL_CLIENT_CA` | `/etc/walg/tls/control-client.ca` | the CA the control plane's client cert chains to | with control mTLS |
 
