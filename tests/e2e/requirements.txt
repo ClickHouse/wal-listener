@@ -1,7 +1,7 @@
 # Phase-0 E2E harness deps. `pip install -r requirements.txt` into a venv.
 pytest>=8.0
 psycopg[binary]>=3.2      # PG client (primary/standby SQL)
-boto3>=1.35               # S3 client; put_object(IfNoneMatch=...) needs a recent botocore
+boto3>=1.44.19               # S3 client; put_object(IfNoneMatch=...) needs a recent botocore
 requests>=2.32            # receiver control API
 # testcontainers is the intended lifecycle layer as scenarios grow (per-container
 # faults). Phase-0 drives compose directly via subprocess for a stable foundation.
