@@ -5,4 +5,4 @@ boto3>=1.35               # S3 client; put_object(IfNoneMatch=...) needs a recen
 requests>=2.32            # receiver control API
 # testcontainers is the intended lifecycle layer as scenarios grow (per-container
 # faults). Phase-0 drives compose directly via subprocess for a stable foundation.
-testcontainers>=4.8
+testcontainers>=4.15.0
