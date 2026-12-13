@@ -19,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use rustls::pki_types::pem::{self, PemObject};
 use x509_cert::Certificate as X509Certificate;
 use x509_cert::der::Decode;
-use x509_cert::der::asn1::ObjectIdentifier;
+use x509_cert::der::oid::db::rfc4519::COMMON_NAME;
 
 /// Build the mTLS server config: present `cert`/`key`, require + verify the
 /// client against the CA chain in `client_ca` (clientAuth, no hostname check),
@@ -58,9 +58,6 @@ fn build_server_config(
         .map_err(|e| anyhow::anyhow!("control server cert/key: {e}"))
 }
 
-/// OID 2.5.4.3 (`id-at-commonName`).
-const OID_COMMON_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
-
 /// A `ClientCertVerifier` that wraps rustls's `WebPkiClientVerifier` (CA-chain +
 /// `clientAuth` EKU + validity) and additionally pins the client cert's Subject
 /// Common Name to `expected_cn`.
@@ -85,12 +82,10 @@ impl CnPinningVerifier {
         let Ok(cert) = X509Certificate::from_der(der) else {
             return false;
         };
-        cert.tbs_certificate
-            .subject
-            .0
+        cert.tbs_certificate()
+            .subject()
             .iter()
-            .flat_map(|rdn| rdn.0.iter())
-            .filter(|atv| atv.oid == OID_COMMON_NAME)
+            .filter(|atv| atv.oid == COMMON_NAME)
             .any(|atv| atv.value.value() == self.expected_cn.as_bytes())
     }
 }
@@ -251,19 +246,17 @@ mod tests {
     }
 
     /// Self-signed CA (a valid trust anchor for the client-cert verifier).
-    fn gen_ca() -> (rcgen::Certificate, rcgen::KeyPair) {
+    fn gen_ca() -> rcgen::CertifiedIssuer<'static, rcgen::KeyPair> {
         let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let key = rcgen::KeyPair::generate().unwrap();
-        let cert = p.self_signed(&key).unwrap();
-        (cert, key)
+        rcgen::CertifiedIssuer::self_signed(p, key).unwrap()
     }
 
     /// Leaf signed by `ca`, carrying the given EKU (e.g. clientAuth) and `cn` as
     /// its Subject Common Name (what [`CnPinningVerifier`] pins on).
     fn gen_leaf(
-        ca: &rcgen::Certificate,
-        ca_key: &rcgen::KeyPair,
+        ca: &rcgen::Issuer<'_, rcgen::KeyPair>,
         cn: &str,
         eku: rcgen::ExtendedKeyUsagePurpose,
     ) -> (rcgen::Certificate, rcgen::KeyPair) {
@@ -271,7 +264,7 @@ mod tests {
         p.distinguished_name.push(rcgen::DnType::CommonName, cn);
         p.extended_key_usages = vec![eku];
         let key = rcgen::KeyPair::generate().unwrap();
-        let cert = p.signed_by(&key, ca, ca_key).unwrap();
+        let cert = p.signed_by(&key, ca).unwrap();
         (cert, key)
     }
 
@@ -335,13 +328,12 @@ mod tests {
 
     #[test]
     fn build_server_config_accepts_ca_and_matching_identity() {
-        let (ca, ca_key) = gen_ca();
+        let ca = gen_ca();
         // A self-signed server identity (the client side isn't exercised here).
         let server = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let ca_f = write_tmp(&ca.pem());
-        let _ = &ca_key; // ca cert alone is the trust anchor
         let crt_f = write_tmp(&server.cert.pem());
-        let key_f = write_tmp(&server.key_pair.serialize_pem());
+        let key_f = write_tmp(&server.signing_key.serialize_pem());
 
         build_server_config(
             crt_f.path().to_str().unwrap(),
@@ -370,18 +362,14 @@ mod tests {
     /// tokio-rustls client primitives (reqwest lacks client-cert support here).
     #[tokio::test]
     async fn mtls_requires_a_valid_client_cert() {
-        let (ca, ca_key) = gen_ca();
+        let ca = gen_ca();
         let server = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let (client, client_key) = gen_leaf(
-            &ca,
-            &ca_key,
-            "cp-client",
-            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
-        );
+        let (client, client_key) =
+            gen_leaf(&ca, "cp-client", rcgen::ExtendedKeyUsagePurpose::ClientAuth);
 
         let ca_f = write_tmp(&ca.pem());
         let srv_crt = write_tmp(&server.cert.pem());
-        let srv_key = write_tmp(&server.key_pair.serialize_pem());
+        let srv_key = write_tmp(&server.signing_key.serialize_pem());
         let cfg = build_server_config(
             srv_crt.path().to_str().unwrap(),
             srv_key.path().to_str().unwrap(),
@@ -435,12 +423,8 @@ mod tests {
 
         // (2) A cert that chains to the same CA but carries the WRONG CN → the
         // CN pin rejects it even though webpki chain validation would pass.
-        let (wrong, wrong_key) = gen_leaf(
-            &ca,
-            &ca_key,
-            "attacker",
-            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
-        );
+        let (wrong, wrong_key) =
+            gen_leaf(&ca, "attacker", rcgen::ExtendedKeyUsagePurpose::ClientAuth);
         let wrong_crt = write_tmp(&wrong.pem());
         let wrong_key_f = write_tmp(&wrong_key.serialize_pem());
         let chain = load_cert_chain(wrong_crt.path().to_str().unwrap()).unwrap();
