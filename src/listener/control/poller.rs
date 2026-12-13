@@ -104,11 +104,11 @@ pub(crate) async fn run(
                 }
             }
         }
-        // Bind the borrow to a local first: a temporary `conn.as_ref().unwrap()` in
+        // Bind the borrow to a local first: a temporary `conn.as_mut().unwrap()` in
         // the match scrutinee would live for the whole match, colliding with the
         // `conn = None` reassignment in the error arm. NLL ends this binding's borrow
         // at its last use (the query below), so that arm is free to reassign `conn`.
-        let c = conn.as_ref().unwrap();
+        let c = conn.as_mut().unwrap();
         let peer = match bounded(
             "poller query",
             CONTROL_QUERY_TIMEOUT,
@@ -138,21 +138,24 @@ pub(crate) async fn run(
         // archiver has stalled, and applies back-pressure.
         if elapsed >= next_disk_manager {
             next_disk_manager = elapsed + DISK_MANAGER_INTERVAL;
-            if let Some(last_archived) = bounded(
+            let Some(last_archived) = bounded(
                 "disk manager: read last_archived",
                 CONTROL_QUERY_TIMEOUT,
-                conn.as_ref().unwrap().last_archived_wal(),
+                conn.as_mut().unwrap().last_archived_wal(),
             )
             .await
-            {
-                if let Some(seg) = last_archived {
-                    shared_state.archived_gate.fetch_max(
-                        seg.start_lsn(WAL_SEGMENT_SIZE) + WAL_SEGMENT_SIZE,
-                        Ordering::Release,
-                    );
-                }
-                disk_manager.sweep(last_archived, false);
+            else {
+                // Timed out or failed query may leave unread replies, reconnect next tick
+                conn = None;
+                continue;
+            };
+            if let Some(seg) = last_archived {
+                shared_state.archived_gate.fetch_max(
+                    seg.start_lsn(WAL_SEGMENT_SIZE) + WAL_SEGMENT_SIZE,
+                    Ordering::Release,
+                );
             }
+            disk_manager.sweep(last_archived, false);
         }
     }
 }

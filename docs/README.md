@@ -13,7 +13,7 @@ flowchart LR
         subgraph ctl["control plane — tasks on the runtime"]
             P["control/poller<br/>(sole-acker + janitor tick)"]
             J["DiskManager.sweep<br/>(prune · fallback-archive · back-pressure)"]
-            CC["ControlConn<br/>(async tokio-postgres side channel)"]
+            CC["ControlConn<br/>(async walrus side channel)"]
             API["mTLS control API :8444<br/>status · upload · connect"]
         end
         SH[("SharedState<br/>fsyncd_lsn · sole_acker · ack_ceiling · retarget")]

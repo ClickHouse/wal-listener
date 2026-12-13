@@ -16,7 +16,9 @@ path = "src/main.rs"
 [dependencies]
 # wal-rus (crate `walrus`): S3 client + storage, config (Settings/Vars), the
 # replication protocol (conn/stream/tls), WAL segment + LSN helpers, compression.
-walrus = { package = "wal-rus", version = "0.5" }
+walrus = { package = "wal-rus", version = "0.5", default-features = false, features = [
+    "cli", "s3", "gcs", "replication",
+] }
 
 # Versions mirror wal-rus so shared types (rustls, postgres-protocol, hyper, …)
 # resolve to a single copy and unify across the crate boundary.
@@ -27,9 +29,6 @@ fallible-iterator = "0.2"
 # Safe SIGINT/SIGTERM handling: registers a handler that sets an AtomicBool the
 # tokio-free receive loop polls (replaces a hand-rolled `unsafe` sigaction).
 signal-hook = "0.4"
-# Side-channel status queries reuse walrus's aws-lc-rs TLS config.
-tokio-postgres = "0.7"
-tokio-postgres-rustls = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 # Parse client cert Subject CN for control API identity pinning.
@@ -48,8 +47,16 @@ anyhow = "1"
 # the tree via wal-rus, and the same polynomial Postgres uses for WAL records.
 crc32c = "0.6"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 clap = { version = "4", features = ["derive", "env"] }
+
+[features]
+default = ["zstd", "lz4", "brotli", "lzma", "gzip", "libsodium"]
+zstd = ["walrus/zstd"]
+lz4 = ["walrus/lz4"]
+brotli = ["walrus/brotli"]
+lzma = ["walrus/lzma"]
+gzip = ["walrus/gzip"]
+libsodium = ["walrus/libsodium"]
 
 [dev-dependencies]
 tempfile = "3"

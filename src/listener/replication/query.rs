@@ -1,6 +1,7 @@
 //! Replication-protocol commands over an established [`SyncReplicationConn`].
 
 use anyhow::{Context, Result, anyhow, bail};
+use postgres_protocol::escape::escape_identifier;
 use postgres_protocol::message::backend::Message;
 
 use super::conn::SyncReplicationConn;
@@ -112,7 +113,8 @@ impl SyncReplicationConn {
     /// `CREATE_REPLICATION_SLOT <name> PHYSICAL`. A pre-existing slot (42710) is
     /// treated as success (idempotent across a crash between check and create).
     pub(crate) fn create_physical_replication_slot(&mut self, name: &str) -> Result<()> {
-        self.send_query(&format!("CREATE_REPLICATION_SLOT {name} PHYSICAL"))?;
+        let ident = escape_identifier(name);
+        self.send_query(&format!("CREATE_REPLICATION_SLOT {ident} PHYSICAL"))?;
         self.drain_rows(&format!("CREATE_REPLICATION_SLOT {name}"), Some("42710"))?;
         Ok(())
     }
@@ -127,9 +129,10 @@ impl SyncReplicationConn {
     ) -> Result<()> {
         let lsn = format_pg_lsn(start_lsn);
         let cmd = match slot_name {
-            Some(slot) => {
-                format!("START_REPLICATION SLOT {slot} PHYSICAL {lsn} TIMELINE {timeline}")
-            }
+            Some(slot) => format!(
+                "START_REPLICATION SLOT {} PHYSICAL {lsn} TIMELINE {timeline}",
+                escape_identifier(slot)
+            ),
             None => format!("START_REPLICATION {lsn} TIMELINE {timeline}"),
         };
         self.send_query(&cmd)?;
