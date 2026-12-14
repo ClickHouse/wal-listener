@@ -684,6 +684,7 @@ mod tests {
                 password: None,
                 database: "d".into(),
                 application_name: "walrus".into(),
+                tls_server_name: None,
                 sslmode: SslMode::Disable,
                 tls: TlsParams::default(),
             },

@@ -127,6 +127,10 @@ impl Cli {
                     .get("WAL_LISTENER_STAMP_DELAY_SECS")
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(DEFAULT_STAMP_DELAY_SECS);
+                listener::require_verified_pg(
+                    &mut cfg,
+                    vars.get("WAL_LISTENER_PGSSL_SUBJECT_NAME"),
+                )?;
 
                 // Start the listener.
                 listener::run(

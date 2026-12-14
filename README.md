@@ -58,24 +58,12 @@ environment — there are no positional arguments. Run these steps:
 - **Configure the primary connection** (libpq vars, read directly by the binary):
   ```sh
   export PGHOST=primary.example.com PGPORT=5432 PGUSER=repl PGDATABASE=postgres
-  export PGSSLMODE=verify-ca PGSSLROOTCERT=/etc/walg/tls/server-ca.crt
-  export PGSSLCERT=/etc/walg/tls/client.crt PGSSLKEY=/etc/walg/tls/client.key
+  export PGSSLMODE=verify-full PGSSLROOTCERT=/etc/walg/tls/pgssl-server.ca
+  export PGSSLCERT=/etc/walg/tls/pgssl-client.crt PGSSLKEY=/etc/walg/tls/pgssl-client.key
+  # Required: the DNS name the primary's server cert must carry (PGHOST may be an IP):
+  export WAL_LISTENER_PGSSL_SUBJECT_NAME=pgxxxx.pg.ubicloud.app
   ```
-  In the container, the entrypoint takes `PGSSLCERT` / `PGSSLKEY` / `PGSSLROOTCERT` from the
-  environment when they are set, and otherwise uses the mounted-Secret defaults:
-
-  | Env var | Default |
-  |---|---|
-  | `PGSSLCERT` | `/etc/walg/tls/client.crt` |
-  | `PGSSLKEY` | `/etc/walg/tls/client.key` |
-  | `PGSSLROOTCERT` | `/etc/walg/tls/server-ca.crt` |
-
-  It always sets `PGSSLMODE=verify-ca`, and exits if any of the three files is unreadable.
-- **Subject-name parameters (optional, not enforced yet).** `WAL_LISTENER_PGSSL_SUBJECT_NAME`
-  (the name the primary's server cert is to carry) and
-  `WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME` (the name the control plane's client cert is to
-  carry) are accepted and logged at startup, as `…=<value> (not enforced yet)` or `… unset`.
-  Nothing checks them yet; any value, or none, is fine.
+  See [Primary TLS](#primary-tls) for the verification rules and the container defaults.
 - **Configure the slot + local partials dir** (the receiver joins the quorum as
   `WAL_LISTENER_APPLICATION_NAME` — optional, defaults to the slot — which must appear in
   `synchronous_standby_names`):
@@ -92,14 +80,17 @@ environment — there are no positional arguments. Run these steps:
   export GOOGLE_APPLICATION_CREDENTIALS=
   ```
 - **Secure the control API, set the retention budget, log level and admin API.** The control
-  API always listens on `WAL_LISTENER_CONTROL_PORT` (default 8444); without the three
-  `WAL_LISTENER_CONTROL_TLS_*` / `_CLIENT_CA` vars it serves **plain, unauthenticated HTTP**,
-  so set them outside local testing:
+  API always listens on `WAL_LISTENER_CONTROL_PORT` (default 8444) and requires mTLS: without
+  `WAL_LISTENER_CONTROL_TLS_CERT` / `_TLS_KEY` / `_CLIENT_CA` and
+  `WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME` the listener exits at startup, as it does on any
+  control TLS error. There is no plain-HTTP mode; for local runs, mint certs with
+  `tests/cert/gen-certs.sh`:
   ```sh
   export WAL_LISTENER_CONTROL_PORT=8444
   export WAL_LISTENER_CONTROL_TLS_CERT=/etc/walg/tls/control-server.crt WAL_LISTENER_CONTROL_TLS_KEY=/etc/walg/tls/control-server.key
   export WAL_LISTENER_CONTROL_CLIENT_CA=/etc/walg/tls/control-client.ca
-  export WAL_LISTENER_CONTROL_CLIENT_CN=my-control-plane   # pinned client-cert CN (required with mTLS)
+  # DNS SAN the control plane's client cert must carry (required):
+  export WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME=client.control.wallistener.<resource-ubid>.<suffix>
   export WAL_LISTENER_MAX_RETAINED_BYTES=$((10 * 1024 * 1024 * 1024))
   export WAL_LISTENER_TCP_USER_TIMEOUT_SECS=15   # a silent primary ends the stream after this
   export WAL_LISTENER_STAMP_DELAY_SECS=30        # stamp this long after the stream ends
@@ -111,9 +102,54 @@ environment — there are no positional arguments. Run these steps:
   wal-listener
   ```
 
+## Primary TLS
+
+The listener streams from the primary over mTLS, presenting `PGSSLCERT`/`PGSSLKEY`, and
+always verifies the primary's server cert with `PGSSLMODE=verify-full`: the chain to
+`PGSSLROOTCERT`, plus a DNS SAN matching `WAL_LISTENER_PGSSL_SUBJECT_NAME`. Any other
+`PGSSLMODE` (including walrus's default `prefer` when it is unset), a missing root, or a
+missing name stops the listener at startup. This applies to both the replication stream
+and the status-query connection.
+
+The `PGSSLROOTCERT` file must hold the CA(s) the primary's server cert chains to; the
+container never falls back to system or bundled public roots. The file may hold several PEM
+certs, and a server cert that chains to any of them is accepted; ubicloud writes a 2-root
+bundle per resource (current and next CA) so a CA rotation overlaps. Publicly signed
+primaries (a public CA bundle in that file) are planned.
+
+`WAL_LISTENER_PGSSL_SUBJECT_NAME` is the DNS name the cert must carry, e.g.
+`pgxxxx.pg.ubicloud.app`; a wildcard SAN covering it also matches. The listener still dials
+`PGHOST` (usually an IP); only the TLS check uses the name. It is fixed for the listener's
+life, so `POST /v1/connect` after a failover changes the dial host and keeps the expected
+name.
+
+In the container, the entrypoint takes `PGSSLCERT` / `PGSSLKEY` / `PGSSLROOTCERT` from the
+environment when they are set, and otherwise uses the mounted-Secret defaults:
+
+| Env var | Default |
+|---|---|
+| `PGSSLCERT` | `/etc/walg/tls/pgssl-client.crt` |
+| `PGSSLKEY` | `/etc/walg/tls/pgssl-client.key` |
+| `PGSSLROOTCERT` | `/etc/walg/tls/pgssl-server.ca` |
+
+It exits if any of the three files is unreadable, the root CA file is empty, or
+`WAL_LISTENER_PGSSL_SUBJECT_NAME` is unset, and always sets `PGSSLMODE=verify-full`.
+
 ## Control API
 
-Port `WAL_LISTENER_CONTROL_PORT` (default 8444):
+Port `WAL_LISTENER_CONTROL_PORT` (default 8444), mTLS. The client cert must chain to
+`WAL_LISTENER_CONTROL_CLIENT_CA`, carry the clientAuth EKU, and carry a DNS SAN matching
+`WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME`.
+
+- **Identity = a DNS SAN pin over the client CA.** The client CA may also sign other
+  client certs (replication, customer), so chaining to it is not enough. Right after the
+  handshake, before any HTTP, the listener checks the client cert's DNS SANs against
+  `WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME` (e.g.
+  `client.control.wallistener.<resource-ubid>.<suffix>`) and closes the connection on a
+  mismatch. The Subject CN is never consulted. The name is required whenever control mTLS
+  is on; a missing or non-DNS value stops startup.
+- **Rotation = pod restart.** The cert, key and client CA are read once at startup. To
+  rotate them, rewrite the Secret and restart the listener.
 
 - `GET /v1/status` — `lastAcceptedLsn` (the highest LSN the receiver vouches for) and the primary it streams from.
 - `POST /v1/upload` `{"fromLsn", "toLsn"}` — upload retained WAL up to `toLsn` to the tail folder; `409` if `toLsn` is past what the receiver holds.

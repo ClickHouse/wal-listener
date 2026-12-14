@@ -257,16 +257,24 @@ fn json(status: StatusCode, body: serde_json::Value) -> Response<Full<Bytes>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ApiState, serve};
+    use super::super::{ApiState, serve_conn};
     use crate::listener::SharedState;
+    use hyper_util::rt::TokioIo;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use tokio::net::TcpListener;
 
+    /// Routes over plain TCP: these tests cover the handlers, and the mTLS wrap that
+    /// production always applies is covered in `tls`.
     async fn serve_state(state: Arc<ApiState>) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, state, None));
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                tokio::spawn(serve_conn(TokioIo::new(tcp), state.clone()));
+            }
+        });
         addr
     }
 

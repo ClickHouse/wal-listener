@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Generate the E2E TLS material: a throwaway root CA, one PostgreSQL server cert
-# (shared by the primary + standby), and one replication client cert (CN=repl, which
-# PostgreSQL `cert` auth maps to the repl role). Output goes to ./out (gitignored).
+# (shared by the primary + standby), one replication client cert (CN=repl, which
+# PostgreSQL `cert` auth maps to the repl role), the control API's server cert, and the
+# control-plane client cert, whose DNS SAN is the name the control API pins. Output goes
+# to ./out (gitignored).
 #
 # Idempotent: reuses existing material unless FORCE=1, so re-runs don't churn the
 # Docker build cache. Everything here is TEST-ONLY — the CA key is unencrypted;
@@ -16,7 +18,8 @@ CNF="$HERE/openssl"
 DAYS="${DAYS:-3650}"
 
 if [[ "${FORCE:-0}" != "1" && -f "$OUT/ca.crt" && -f "$OUT/server.crt" \
-      && -f "$OUT/repl.crt" && -f "$OUT/control.crt" && -f "$OUT/cp.crt" ]]; then
+      && -f "$OUT/repl.crt" && -f "$OUT/control.crt" && -f "$OUT/cp.crt" ]] \
+   && openssl x509 -in "$OUT/cp.crt" -noout -ext subjectAltName 2>/dev/null | grep -q DNS:; then
   echo "cert: reusing existing material in $OUT (FORCE=1 to regenerate)"
   exit 0
 fi
@@ -45,7 +48,7 @@ sign() {
 sign server  "/CN=wal-listener-e2e-pg"      "server:v3_server"  # primary/standby TLS
 sign repl    "/CN=repl"                     "client:v3_client"  # replication client (CN→role)
 sign control "/CN=wal-listener-e2e-control" "server:v3_server"  # receiver control API :8444
-sign cp      "/CN=wal-listener-cp"          "client:v3_client"  # control-API client (pinned CN)
+sign cp      "/CN=wal-listener-cp"          "client:v3_control_client"  # control-API client (pinned DNS SAN)
 
 rm -f "$OUT/ca.srl"
 chmod 600 "$OUT"/*.key

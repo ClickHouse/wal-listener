@@ -11,6 +11,7 @@ pub mod uploader;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub(crate) use replication::require_verified_pg;
 pub(crate) use service::run;
 pub(crate) use shared_state::{
     Batching, SharedState, TargetPrimary, WAL_SEGMENT_SIZE, process_ms, process_ms_at,

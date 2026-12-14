@@ -20,23 +20,25 @@
 #   WAL_LISTENER_MAX_RETAINED_BYTES (10 GiB; the back-pressure budget),
 #   WAL_LISTENER_CONTROL_PORT (8444),
 #   PGSSLCERT / PGSSLKEY / PGSSLROOTCERT — paths to the replication client cert, key
-#     and the primary's server CA. Default to /etc/walg/tls/client.crt, client.key
-#     and server-ca.crt (the mounted-Secret layout below) when unset or empty.
-#   WAL_LISTENER_PGSSL_SUBJECT_NAME — the name the primary's server cert will be
-#     checked against; WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME — the name the control
-#     plane's client cert will be checked against. Both are only logged for now (not
-#     enforced yet); unset or any value is fine.
+#     and the primary's server CA. Default to /etc/walg/tls/pgssl-client.crt,
+#     pgssl-client.key and pgssl-server.ca.
+#   WAL_LISTENER_PGSSL_SUBJECT_NAME (required) — the DNS name the primary's server
+#     cert. The primary connection always runs verify-full against it.
 #   WALG_LOG_LEVEL (NORMAL),
 #   AWS_ENDPOINT / AWS_S3_FORCE_PATH_STYLE (non-AWS S3; read by walrus directly),
 #   WALG_GS_ENDPOINT (fake-gcs-server; read by walrus directly).
 #
 # Mounted (ro) under /etc/walg/tls (from a K8s Secret) unless PGSSL* point elsewhere:
-#   Replication mTLS (required; checked below): client.crt, client.key, server-ca.crt —
+#   Replication mTLS (required; checked below): pgssl-client.crt, pgssl-client.key,
+#     pgssl-server.ca —
 #     the identity the receiver presents to stream from the primary (-> PGSSL*).
-#   Control-API mTLS (optional): the control server cert/key + client CA, by default
-#     control-server.crt, control-server.key and control-client.ca. Consumed directly
-#     by the binary via WAL_LISTENER_CONTROL_TLS_CERT/_TLS_KEY/_CLIENT_CA/_CLIENT_CN
-#     (their paths come from those vars) — not by this script.
+#   Control-API mTLS (required): the control
+#     server cert/key + client CA, by default control-server.crt, control-server.key
+#     and control-client.ca. Consumed directly by the binary via
+#     WAL_LISTENER_CONTROL_TLS_CERT/_TLS_KEY/_CLIENT_CA (their paths come from those
+#     vars);
+#     WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME — the DNS SAN of the control plane's 
+#     client cert.
 
 set -euo pipefail
 
@@ -49,20 +51,26 @@ for var in WAL_LISTENER_PRIMARY_HOST WAL_LISTENER_PRIMARY_USER WAL_LISTENER_SLOT
 done
 
 # 2) Required certs: from PGSSLCERT/PGSSLKEY/PGSSLROOTCERT, else the default mount.
-PGSSLCERT="${PGSSLCERT:-/etc/walg/tls/client.crt}"
-PGSSLKEY="${PGSSLKEY:-/etc/walg/tls/client.key}"
-PGSSLROOTCERT="${PGSSLROOTCERT:-/etc/walg/tls/server-ca.crt}"
+PGSSLCERT="${PGSSLCERT:-/etc/walg/tls/pgssl-client.crt}"
+PGSSLKEY="${PGSSLKEY:-/etc/walg/tls/pgssl-client.key}"
+PGSSLROOTCERT="${PGSSLROOTCERT:-/etc/walg/tls/pgssl-server.ca}"
 for f in "$PGSSLCERT" "$PGSSLKEY" "$PGSSLROOTCERT"; do
   [ -r "$f" ] || die "expected mounted secret at $f (mount it from a K8s Secret)"
 done
+
+# The trust root for the primary's server cert.
+[ -s "$PGSSLROOTCERT" ] || die "PGSSLROOTCERT=$PGSSLROOTCERT is empty (it must hold the CA(s) the primary's server cert chains to)"
 
 # 3) Map the WAL_LISTENER_PRIMARY_* env onto libpq + walrus vars
 export PGHOST="$WAL_LISTENER_PRIMARY_HOST"
 export PGPORT="${WAL_LISTENER_PRIMARY_PORT:-5432}"
 export PGUSER="$WAL_LISTENER_PRIMARY_USER"
 export PGDATABASE="${WAL_LISTENER_PRIMARY_DB:-postgres}"
-export PGSSLMODE=verify-ca
 export PGSSLCERT PGSSLKEY PGSSLROOTCERT
+
+# Server-name check: verify-full against WAL_LISTENER_PGSSL_SUBJECT_NAME.
+[ -n "${WAL_LISTENER_PGSSL_SUBJECT_NAME:-}" ] || die "WAL_LISTENER_PGSSL_SUBJECT_NAME is required (the DNS name the primary's server cert must carry)"
+export PGSSLMODE=verify-full
 
 # wal-listener reads WAL_LISTENER_PARTIAL_DIR (inherited from the env); 
 PARTIAL_DIR="${WAL_LISTENER_PARTIAL_DIR:-/var/lib/walg/partials}"
@@ -98,14 +106,8 @@ mkdir -p "$PARTIAL_DIR"
 log "primary=$PGHOST:$PGPORT slot=$WAL_LISTENER_SLOT_NAME partial_dir=$PARTIAL_DIR"
 log "control_port=${WAL_LISTENER_CONTROL_PORT:-<disabled>} log=$WALG_LOG_LEVEL"
 log "pg tls: sslmode=$PGSSLMODE cert=$PGSSLCERT key=$PGSSLKEY rootcert=$PGSSLROOTCERT"
-# Subject-name params: accepted and logged only, nothing checks them yet.
-for var in WAL_LISTENER_PGSSL_SUBJECT_NAME WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME; do
-  if [ -n "${!var:-}" ]; then
-    log "$var=${!var} (not enforced yet)"
-  else
-    log "$var unset"
-  fi
-done
+log "WAL_LISTENER_PGSSL_SUBJECT_NAME=$WAL_LISTENER_PGSSL_SUBJECT_NAME (verify-full)"
+log "WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME=${WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME:-<unset: the binary refuses to start>}"
 if [ -n "${WALG_S3_PREFIX:-}" ]; then
   log "storage=s3 prefix=$WALG_S3_PREFIX endpoint=${AWS_ENDPOINT_URL:-${AWS_ENDPOINT:-<default>}}"
 else
