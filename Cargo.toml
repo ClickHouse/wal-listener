@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 # wal-rus (crate `walrus`): S3 client + storage, config (Settings/Vars), the
 # replication protocol (conn/stream/tls), WAL segment + LSN helpers, compression.
-walrus = { package = "wal-rus", version = "0.5", default-features = false, features = [
+walrus = { package = "wal-rus", version = "0.6", default-features = false, features = [
     "cli", "s3", "gcs", "replication",
 ] }
 

@@ -2474,9 +2474,9 @@ dependencies = [
 
 [[package]]
 name = "wal-rus"
-version = "0.5.1"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7d3044dd12ec4407bab6c7cb9b844b8bf7995bae770ba1785b77135c09dcfca"
+checksum = "2f730aa5c26ec4417df97ca74d0967095cddb53dd894acaa8aec591abb554420"
 dependencies = [
  "anyhow",
  "async-compression",

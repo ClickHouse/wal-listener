@@ -147,7 +147,9 @@ services:
       # left unset so the entrypoint's default (/etc/walg/tls/server-ca.crt) is covered.
       PGSSLCERT: /etc/walg/tls/pgssl-client.crt
       PGSSLKEY: /etc/walg/tls/pgssl-client.key
-      # Accepted and logged only (not enforced yet).
+      # verify-full against this SAN. It is per-listener: after a failover the
+      # receiver dials the standby and still expects this name (the shared e2e
+      # server cert carries it).
       WAL_LISTENER_PGSSL_SUBJECT_NAME: primary
       WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME: wal-listener-cp
       WAL_LISTENER_SLOT_NAME: receiver

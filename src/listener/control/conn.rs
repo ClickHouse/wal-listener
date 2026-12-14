@@ -14,6 +14,7 @@ pub(crate) struct ControlConn {
 
 impl ControlConn {
     /// Open a normal (non-replication) async connection to the primary.
+    /// walrus verifies the server cert against `cfg.tls_name()`.
     pub(crate) async fn connect(cfg: &PgConfig) -> Result<Self> {
         let conn = ReplicationConn::connect_with(cfg, false)
             .await
