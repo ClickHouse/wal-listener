@@ -64,9 +64,6 @@ environment — there are no positional arguments. Run these steps:
   export WAL_LISTENER_PGSSL_SUBJECT_NAME=pgxxxx.pg.ubicloud.app
   ```
   See [Primary TLS](#primary-tls) for the verification rules and the container defaults.
-- **Control client subject name (optional, not enforced yet).**
-  `WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME` (the name the control plane's client cert is to
-  carry) is accepted and logged at startup, as `…=<value> (not enforced yet)` or `… unset`.
 - **Configure the slot + local partials dir** (the receiver joins the quorum as
   `WAL_LISTENER_APPLICATION_NAME` — optional, defaults to the slot — which must appear in
   `synchronous_standby_names`):
@@ -83,14 +80,17 @@ environment — there are no positional arguments. Run these steps:
   export GOOGLE_APPLICATION_CREDENTIALS=
   ```
 - **Secure the control API, set the retention budget, log level and admin API.** The control
-  API always listens on `WAL_LISTENER_CONTROL_PORT` (default 8444); without the three
-  `WAL_LISTENER_CONTROL_TLS_*` / `_CLIENT_CA` vars it serves **plain, unauthenticated HTTP**,
-  so set them outside local testing:
+  API always listens on `WAL_LISTENER_CONTROL_PORT` (default 8444) and requires mTLS: without
+  `WAL_LISTENER_CONTROL_TLS_CERT` / `_TLS_KEY` / `_CLIENT_CA` and
+  `WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME` the listener exits at startup, as it does on any
+  control TLS error. There is no plain-HTTP mode; for local runs, mint certs with
+  `tests/cert/gen-certs.sh`:
   ```sh
   export WAL_LISTENER_CONTROL_PORT=8444
   export WAL_LISTENER_CONTROL_TLS_CERT=/etc/walg/tls/control-server.crt WAL_LISTENER_CONTROL_TLS_KEY=/etc/walg/tls/control-server.key
   export WAL_LISTENER_CONTROL_CLIENT_CA=/etc/walg/tls/control-client.ca
-  export WAL_LISTENER_CONTROL_CLIENT_CN=my-control-plane   # pinned client-cert CN (required with mTLS)
+  # DNS SAN the control plane's client cert must carry (required):
+  export WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME=client.control.wallistener.<resource-ubid>.<suffix>
   export WAL_LISTENER_MAX_RETAINED_BYTES=$((10 * 1024 * 1024 * 1024))
   export WAL_LISTENER_TCP_USER_TIMEOUT_SECS=15   # a silent primary ends the stream after this
   export WAL_LISTENER_STAMP_DELAY_SECS=30        # stamp this long after the stream ends
@@ -137,7 +137,19 @@ It exits if any of the three files is unreadable, the root CA file is empty, or
 
 ## Control API
 
-Port `WAL_LISTENER_CONTROL_PORT` (default 8444):
+Port `WAL_LISTENER_CONTROL_PORT` (default 8444), mTLS. The client cert must chain to
+`WAL_LISTENER_CONTROL_CLIENT_CA`, carry the clientAuth EKU, and carry a DNS SAN matching
+`WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME`.
+
+- **Identity = a DNS SAN pin over the client CA.** The client CA may also sign other
+  client certs (replication, customer), so chaining to it is not enough. Right after the
+  handshake, before any HTTP, the listener checks the client cert's DNS SANs against
+  `WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME` (e.g.
+  `client.control.wallistener.<resource-ubid>.<suffix>`) and closes the connection on a
+  mismatch. The Subject CN is never consulted. The name is required whenever control mTLS
+  is on; a missing or non-DNS value stops startup.
+- **Rotation = pod restart.** The cert, key and client CA are read once at startup. To
+  rotate them, rewrite the Secret and restart the listener.
 
 - `GET /v1/status` — `lastAcceptedLsn` (the highest LSN the receiver vouches for) and the primary it streams from.
 - `POST /v1/upload` `{"fromLsn", "toLsn"}` — upload retained WAL up to `toLsn` to the tail folder; `409` if `toLsn` is past what the receiver holds.

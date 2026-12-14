@@ -24,8 +24,6 @@
 #     and server-ca.crt.
 #   WAL_LISTENER_PGSSL_SUBJECT_NAME (required) — the DNS name the primary's server
 #     cert. The primary connection always runs verify-full against it.
-#   WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME — the name the control plane's client cert
-#     will be checked against; only logged for now (not enforced yet).
 #   WALG_LOG_LEVEL (NORMAL),
 #   AWS_ENDPOINT / AWS_S3_FORCE_PATH_STYLE (non-AWS S3; read by walrus directly),
 #   WALG_GS_ENDPOINT (fake-gcs-server; read by walrus directly).
@@ -33,10 +31,13 @@
 # Mounted (ro) under /etc/walg/tls (from a K8s Secret) unless PGSSL* point elsewhere:
 #   Replication mTLS (required; checked below): client.crt, client.key, server-ca.crt —
 #     the identity the receiver presents to stream from the primary (-> PGSSL*).
-#   Control-API mTLS (optional): the control server cert/key + client CA, by default
-#     control-server.crt, control-server.key and control-client.ca. Consumed directly
-#     by the binary via WAL_LISTENER_CONTROL_TLS_CERT/_TLS_KEY/_CLIENT_CA/_CLIENT_CN
-#     (their paths come from those vars) — not by this script.
+#   Control-API mTLS (required): the control
+#     server cert/key + client CA, by default control-server.crt, control-server.key
+#     and control-client.ca. Consumed directly by the binary via
+#     WAL_LISTENER_CONTROL_TLS_CERT/_TLS_KEY/_CLIENT_CA (their paths come from those
+#     vars);
+#     WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME — the DNS SAN of the control plane's 
+#     client cert.
 
 set -euo pipefail
 
@@ -105,11 +106,7 @@ log "primary=$PGHOST:$PGPORT slot=$WAL_LISTENER_SLOT_NAME partial_dir=$PARTIAL_D
 log "control_port=${WAL_LISTENER_CONTROL_PORT:-<disabled>} log=$WALG_LOG_LEVEL"
 log "pg tls: sslmode=$PGSSLMODE cert=$PGSSLCERT key=$PGSSLKEY rootcert=$PGSSLROOTCERT"
 log "WAL_LISTENER_PGSSL_SUBJECT_NAME=$WAL_LISTENER_PGSSL_SUBJECT_NAME (verify-full)"
-if [ -n "${WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME:-}" ]; then
-  log "WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME=$WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME (not enforced yet)"
-else
-  log "WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME unset"
-fi
+log "WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME=${WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME:-<unset: the binary refuses to start>}"
 if [ -n "${WALG_S3_PREFIX:-}" ]; then
   log "storage=s3 prefix=$WALG_S3_PREFIX endpoint=${AWS_ENDPOINT_URL:-${AWS_ENDPOINT:-<default>}}"
 else
