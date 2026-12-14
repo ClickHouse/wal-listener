@@ -15,7 +15,7 @@ flowchart TB
         RC["SyncReplicationConn<br/>(START_REPLICATION stream — no SQL)"]
     end
     subgraph ctl["Async control loop"]
-        CC["ControlConn (async tokio-postgres)<br/>opened lazily on the first poll tick, reused"]
+        CC["ControlConn (async walrus ReplicationConn)<br/>opened lazily on the first poll tick, reused"]
     end
     PG[("primary")]
 
