@@ -58,8 +58,8 @@ environment — there are no positional arguments. Run these steps:
 - **Configure the primary connection** (libpq vars, read directly by the binary):
   ```sh
   export PGHOST=primary.example.com PGPORT=5432 PGUSER=repl PGDATABASE=postgres
-  export PGSSLMODE=verify-full PGSSLROOTCERT=/etc/walg/tls/server-ca.crt
-  export PGSSLCERT=/etc/walg/tls/client.crt PGSSLKEY=/etc/walg/tls/client.key
+  export PGSSLMODE=verify-full PGSSLROOTCERT=/etc/walg/tls/pgssl-server.ca
+  export PGSSLCERT=/etc/walg/tls/pgssl-client.crt PGSSLKEY=/etc/walg/tls/pgssl-client.key
   # Required: the DNS name the primary's server cert must carry (PGHOST may be an IP):
   export WAL_LISTENER_PGSSL_SUBJECT_NAME=pgxxxx.pg.ubicloud.app
   ```
@@ -128,9 +128,9 @@ environment when they are set, and otherwise uses the mounted-Secret defaults:
 
 | Env var | Default |
 |---|---|
-| `PGSSLCERT` | `/etc/walg/tls/client.crt` |
-| `PGSSLKEY` | `/etc/walg/tls/client.key` |
-| `PGSSLROOTCERT` | `/etc/walg/tls/server-ca.crt` |
+| `PGSSLCERT` | `/etc/walg/tls/pgssl-client.crt` |
+| `PGSSLKEY` | `/etc/walg/tls/pgssl-client.key` |
+| `PGSSLROOTCERT` | `/etc/walg/tls/pgssl-server.ca` |
 
 It exits if any of the three files is unreadable, the root CA file is empty, or
 `WAL_LISTENER_PGSSL_SUBJECT_NAME` is unset, and always sets `PGSSLMODE=verify-full`.

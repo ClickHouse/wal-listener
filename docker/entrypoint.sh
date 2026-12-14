@@ -20,8 +20,8 @@
 #   WAL_LISTENER_MAX_RETAINED_BYTES (10 GiB; the back-pressure budget),
 #   WAL_LISTENER_CONTROL_PORT (8444),
 #   PGSSLCERT / PGSSLKEY / PGSSLROOTCERT — paths to the replication client cert, key
-#     and the primary's server CA. Default to /etc/walg/tls/client.crt, client.key
-#     and server-ca.crt.
+#     and the primary's server CA. Default to /etc/walg/tls/pgssl-client.crt,
+#     pgssl-client.key and pgssl-server.ca.
 #   WAL_LISTENER_PGSSL_SUBJECT_NAME (required) — the DNS name the primary's server
 #     cert. The primary connection always runs verify-full against it.
 #   WALG_LOG_LEVEL (NORMAL),
@@ -29,7 +29,8 @@
 #   WALG_GS_ENDPOINT (fake-gcs-server; read by walrus directly).
 #
 # Mounted (ro) under /etc/walg/tls (from a K8s Secret) unless PGSSL* point elsewhere:
-#   Replication mTLS (required; checked below): client.crt, client.key, server-ca.crt —
+#   Replication mTLS (required; checked below): pgssl-client.crt, pgssl-client.key,
+#     pgssl-server.ca —
 #     the identity the receiver presents to stream from the primary (-> PGSSL*).
 #   Control-API mTLS (required): the control
 #     server cert/key + client CA, by default control-server.crt, control-server.key
@@ -50,9 +51,9 @@ for var in WAL_LISTENER_PRIMARY_HOST WAL_LISTENER_PRIMARY_USER WAL_LISTENER_SLOT
 done
 
 # 2) Required certs: from PGSSLCERT/PGSSLKEY/PGSSLROOTCERT, else the default mount.
-PGSSLCERT="${PGSSLCERT:-/etc/walg/tls/client.crt}"
-PGSSLKEY="${PGSSLKEY:-/etc/walg/tls/client.key}"
-PGSSLROOTCERT="${PGSSLROOTCERT:-/etc/walg/tls/server-ca.crt}"
+PGSSLCERT="${PGSSLCERT:-/etc/walg/tls/pgssl-client.crt}"
+PGSSLKEY="${PGSSLKEY:-/etc/walg/tls/pgssl-client.key}"
+PGSSLROOTCERT="${PGSSLROOTCERT:-/etc/walg/tls/pgssl-server.ca}"
 for f in "$PGSSLCERT" "$PGSSLKEY" "$PGSSLROOTCERT"; do
   [ -r "$f" ] || die "expected mounted secret at $f (mount it from a K8s Secret)"
 done

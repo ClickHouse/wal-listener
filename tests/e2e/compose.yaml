@@ -122,7 +122,7 @@ services:
         set -e
         cp /seed/repl.crt    /etc/walg/tls/pgssl-client.crt
         cp /seed/repl.key    /etc/walg/tls/pgssl-client.key
-        cp /seed/ca.crt      /etc/walg/tls/server-ca.crt
+        cp /seed/ca.crt      /etc/walg/tls/pgssl-server.ca
         cp /seed/ca.crt      /etc/walg/tls/control-client.ca
         cp /seed/control.crt /etc/walg/tls/control-server.crt
         cp /seed/control.key /etc/walg/tls/control-server.key
@@ -144,7 +144,7 @@ services:
       WAL_LISTENER_PRIMARY_HOST: primary
       WAL_LISTENER_PRIMARY_USER: repl
       # The client cert/key come in through the env (the pgssl-* names); the root CA is
-      # left unset so the entrypoint's default (/etc/walg/tls/server-ca.crt) is covered.
+      # left unset so the entrypoint's default (/etc/walg/tls/pgssl-server.ca) is covered.
       PGSSLCERT: /etc/walg/tls/pgssl-client.crt
       PGSSLKEY: /etc/walg/tls/pgssl-client.key
       # verify-full against this SAN. It is per-listener: after a failover the
