@@ -1,6 +1,5 @@
 //! The synchronous WAL segment writer.
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -9,16 +8,18 @@ use anyhow::{Context, Result};
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::wal::segment::SegmentName;
 
-use super::recovery_mark;
+use super::{DiskFs, recovery_mark};
 
 pub(crate) struct SyncSegmentWriter {
     seg_size: u64,
     timeline: u32,
-    archive_dir: PathBuf,
+    disk: DiskFs,
     current: Option<CurrentSegment>,
     /// Highest WAL LSN received (write position). Reset to the restart LSN on a
     /// timeline switch / reconnect.
     received_lsn: u64,
+    /// End of last segment fsynced by rotation
+    rotated_lsn: u64,
     /// fsyncs while streaming (batch syncs and rotations) and their total time.
     /// Session-end finalizes are left out: no commit waits on them.
     pub(crate) fsyncs: u64,
@@ -30,25 +31,20 @@ pub(crate) struct SyncSegmentWriter {
 struct CurrentSegment {
     name: SegmentName,
     file: std::fs::File,
-    path: PathBuf,
     bytes_written: u64,
 }
 
 impl SyncSegmentWriter {
-    pub(crate) fn new(
-        timeline: u32,
-        archive_dir: PathBuf,
-        seg_size: u64,
-        start_lsn: u64,
-    ) -> Result<Self> {
-        std::fs::create_dir_all(&archive_dir)
-            .with_context(|| format!("create_dir_all {}", archive_dir.display()))?;
+    pub(crate) fn new(timeline: u32, disk: DiskFs, start_lsn: u64) -> Result<Self> {
+        std::fs::create_dir_all(disk.root())
+            .with_context(|| format!("create_dir_all {}", disk.root().display()))?;
         Ok(Self {
-            seg_size,
+            seg_size: disk.seg_size(),
             timeline,
-            archive_dir,
+            disk,
             current: None,
             received_lsn: start_lsn,
+            rotated_lsn: 0,
             fsyncs: 0,
             fsync_us: 0,
         })
@@ -116,21 +112,11 @@ impl SyncSegmentWriter {
         let seg = self.segment_for_lsn(lsn);
 
         // Clear the recovery mark once new writes starting.
-        recovery_mark::clear(&self.archive_dir);
-        let path = self.archive_dir.join(format!("{}.partial", seg.format()));
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("open {}", path.display()))?;
-        // Pre-extend to seg_size so partial-tail writes leave a zero pad.
-        file.set_len(self.seg_size)?;
+        recovery_mark::clear(self.disk.root());
+        let file = self.disk.create_partial(seg)?;
         self.current = Some(CurrentSegment {
             name: seg,
             file,
-            path,
             bytes_written: 0,
         });
         Ok(())
@@ -141,16 +127,13 @@ impl SyncSegmentWriter {
         let Some(cur) = self.current.take() else {
             return Ok(());
         };
-        let CurrentSegment {
-            name, file, path, ..
-        } = cur;
+        let CurrentSegment { name, file, .. } = cur;
         let started = Instant::now();
         file.sync_all()?;
         self.count_fsync(started);
         drop(file);
-        let dst = self.archive_dir.join(name.format());
-        std::fs::rename(&path, &dst)
-            .with_context(|| format!("rename {} -> {}", path.display(), dst.display()))?;
+        self.disk.complete_partial(name)?;
+        self.rotated_lsn = name.start_lsn(self.seg_size) + self.seg_size;
         tracing::info!(
             target = "wal_receive",
             "segment {} complete, retained",
@@ -162,6 +145,8 @@ impl SyncSegmentWriter {
     /// fdatasync the open partial and raise the durable `frontier` to the synced
     /// write cursor.
     pub(crate) fn sync(&mut self, frontier: &AtomicU64) -> Result<u64> {
+        // Reconnect resumes from frontier, so a lagging one restreams complete segments
+        frontier.fetch_max(self.rotated_lsn, Ordering::Release);
         let Some(cur) = self.current.as_ref() else {
             return Ok(frontier.load(Ordering::Relaxed));
         };
@@ -176,27 +161,27 @@ impl SyncSegmentWriter {
     /// Finish the in-progress segment on a timeline switch / reconnect, fsync'd
     /// and retained on disk. Returns its start LSN (the resume point).
     pub(crate) fn finalize_partial(&mut self, frontier: &AtomicU64) -> Result<Option<u64>> {
+        frontier.fetch_max(self.rotated_lsn, Ordering::Release);
         let Some(cur) = self.current.take() else {
             return Ok(None);
         };
         let CurrentSegment {
             name,
             file,
-            path,
             bytes_written,
         } = cur;
         file.sync_all()?;
         let start = name.start_lsn(self.seg_size);
         if bytes_written == 0 {
             drop(file);
-            let _ = std::fs::remove_file(&path);
-            recovery_mark::clear(&self.archive_dir);
+            self.disk.remove_partial(name);
+            recovery_mark::clear(self.disk.root());
             return Ok(Some(start));
         }
         let durable = start + bytes_written;
         // Persist recovery marker.
         if let Err(e) =
-            recovery_mark::record(&self.archive_dir, &file, &name, durable, bytes_written)
+            recovery_mark::record(self.disk.root(), &file, &name, durable, bytes_written)
         {
             tracing::warn!(
                 target = "wal_receive",
@@ -234,7 +219,7 @@ mod tests {
     use super::*;
 
     fn writer(dir: &std::path::Path, seg_size: u64) -> SyncSegmentWriter {
-        SyncSegmentWriter::new(1, dir.to_path_buf(), seg_size, 0).unwrap()
+        SyncSegmentWriter::new(1, DiskFs::new(dir.to_path_buf(), seg_size).unwrap(), 0).unwrap()
     }
 
     #[test]
@@ -265,6 +250,7 @@ mod tests {
         w.write(0, &[0xAB; 16]).unwrap();
         w.sync(&frontier).unwrap();
         assert_eq!(w.fsyncs, 1, "the rotation fsyncs; the empty sync does not");
+        assert_eq!(frontier.load(Ordering::Relaxed), 16);
         w.write(16, &[0xAB; 4]).unwrap();
         w.sync(&frontier).unwrap();
         assert_eq!(w.fsyncs, 2);
@@ -313,6 +299,29 @@ mod tests {
         );
         let meta = std::fs::metadata(&partial).unwrap();
         assert_eq!(meta.len(), seg_size, "partial keeps the zero pad");
+    }
+
+    #[test]
+    fn finalize_after_rotation_raises_frontier_past_rotated_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = writer(dir.path(), 16);
+        w.write(0, &[0xAB; 16]).unwrap();
+        let frontier = AtomicU64::new(0);
+        assert_eq!(w.finalize_partial(&frontier).unwrap(), None);
+        assert_eq!(frontier.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn failed_rotation_leaves_frontier_behind_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = writer(dir.path(), 16);
+        w.write(0, &[0xAB; 4]).unwrap();
+        let name = w.current.as_ref().unwrap().name.format();
+        std::fs::remove_file(dir.path().join(format!("{name}.partial"))).unwrap();
+        assert!(w.write(4, &[0xAB; 12]).is_err());
+        let frontier = AtomicU64::new(0);
+        assert_eq!(w.finalize_partial(&frontier).unwrap(), None);
+        assert_eq!(frontier.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -373,9 +382,9 @@ mod tests {
             "the mark names the partial, the LSN, and a CRC of its valid prefix"
         );
 
-        let disk = super::super::fs::DiskFs::new(dir.path().to_path_buf(), seg_size);
+        let disk = DiskFs::new(dir.path().to_path_buf(), seg_size).unwrap();
         assert_eq!(
-            disk.recover_position().await.unwrap(),
+            disk.recover_position().await,
             Some(5),
             "restart recovers the fsync'd LSN"
         );

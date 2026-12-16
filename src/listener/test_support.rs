@@ -7,10 +7,13 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use tokio::fs;
 use tokio::io::AsyncWriteExt as _;
+use walrus::pg::wal::segment::SegmentName;
 use walrus::storage::fs::FsStorage;
 use walrus::storage::{
     AsyncReader, ObjectStream, PutIfAbsentOutcome, Result, Storage, StorageError,
 };
+
+use super::localstore::{DiskFs, SyncSegmentWriter};
 
 pub(crate) struct CreateIfAbsentFs {
     inner: FsStorage,
@@ -18,7 +21,7 @@ pub(crate) struct CreateIfAbsentFs {
     /// A complete segment file to drop the first time `put_if_absent` succeeds — emulating
     /// the receiver finishing a segment WHILE an archive pass uploads, so it is absent from
     /// that pass's candidate scan but present for the prune after it.
-    spawn: Option<(PathBuf, u64)>,
+    spawn: Option<(DiskFs, SegmentName)>,
     spawned: std::sync::atomic::AtomicBool,
     /// Answer HEAD with 403, as S3 does for a missing key without s3:ListBucket.
     head_forbidden: bool,
@@ -41,22 +44,22 @@ impl CreateIfAbsentFs {
         self
     }
 
-    /// Drop a `size`-byte file at `retained_dir/name` on the first successful
-    /// `put_if_absent`.
-    pub(crate) fn spawning_segment(mut self, retained_dir: PathBuf, name: &str, size: u64) -> Self {
-        self.spawn = Some((retained_dir.join(name), size));
+    pub(crate) fn spawning_segment(mut self, disk: DiskFs, segment: SegmentName) -> Self {
+        self.spawn = Some((disk, segment));
         self
     }
 
-    async fn maybe_spawn(&self) {
-        let Some((path, size)) = &self.spawn else {
+    fn maybe_spawn(&self) {
+        let Some((disk, segment)) = &self.spawn else {
             return;
         };
         if self.spawned.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return;
         }
-        fs::write(path, vec![0u8; *size as usize])
-            .await
+        let lsn = segment.start_lsn(disk.seg_size());
+        SyncSegmentWriter::new(segment.timeline, disk.clone(), lsn)
+            .unwrap()
+            .write(lsn, &vec![0; disk.seg_size() as usize])
             .expect("spawn segment");
     }
 }
@@ -91,7 +94,7 @@ impl Storage for CreateIfAbsentFs {
                 tokio::io::copy(&mut body, &mut f).await?;
                 f.flush().await?;
                 f.sync_all().await?;
-                self.maybe_spawn().await;
+                self.maybe_spawn();
                 Ok(PutIfAbsentOutcome::Created)
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
