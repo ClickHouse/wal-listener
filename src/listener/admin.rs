@@ -5,7 +5,8 @@
 //! `GET /validate-shutdown` — may this receiver be moved? `GET /metrics` — Prometheus
 //! text for a node-local agent. `GET`/`POST /batching` — read or set fsync batching.
 //! `GET /healthz` — kubelet's probes. Plain HTTP: neither a scraper nor kubelet has a
-//! client cert.
+//! client cert. When configured, the same routes are also served over mTLS
+//! ([`api::admin_tls_from_env`]).
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -20,6 +21,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 
+use super::api::{self, ControlTls};
 use super::replication::STATUS_UPDATE_INTERVAL;
 use super::{Batching, SharedState, process_ms};
 
@@ -293,14 +295,35 @@ async fn set_batching(req: Request<Incoming>, state: &SharedState) -> Response<F
     json(StatusCode::OK, now)
 }
 
-/// Bind and serve the admin API. Disabled unless `WAL_LISTENER_ADMIN_API_PORT` is set,
-/// so nothing new is exposed by default. Every failure is non-fatal: the receiver keeps
-/// acking WAL and the caller fails closed on an unanswered probe.
+/// Bind and serve the admin API, plain and (when configured) mTLS. Every failure is
+/// non-fatal: the receiver keeps acking WAL and the caller fails closed on an
+/// unanswered probe.
 pub(crate) async fn serve_admin_api(shared_state: Arc<SharedState>) {
-    let Some(port) = std::env::var("WAL_LISTENER_ADMIN_API_PORT")
+    let plain_port = std::env::var("WAL_LISTENER_ADMIN_API_PORT")
         .ok()
-        .and_then(|p| p.parse::<u16>().ok())
-    else {
+        .and_then(|p| p.parse::<u16>().ok());
+    // Unlike the control API's, a bad admin TLS config is not fatal: a crash-looping
+    // receiver would drop a sync acker, while a missing port only blocks moves.
+    let (tls_port, tls) = match api::admin_tls_from_env() {
+        Ok(Some((port, tls))) => (Some(port), Some(tls)),
+        Ok(None) => (None, None),
+        Err(e) => {
+            tracing::warn!(target = "admin_api", "admin API mTLS off: {e:#}");
+            (None, None)
+        }
+    };
+    tokio::join!(
+        bind_and_serve(plain_port, None, shared_state.clone()),
+        bind_and_serve(tls_port, tls, shared_state),
+    );
+}
+
+async fn bind_and_serve(
+    port: Option<u16>,
+    tls: Option<Arc<ControlTls>>,
+    shared_state: Arc<SharedState>,
+) {
+    let Some(port) = port else {
         return;
     };
     let listen = format!("0.0.0.0:{port}");
@@ -314,30 +337,61 @@ pub(crate) async fn serve_admin_api(shared_state: Arc<SharedState>) {
             return;
         }
     };
-    tracing::info!(target = "admin_api", "admin API listening on {listen}");
-    if let Err(e) = serve(listener, shared_state).await {
+    let scheme = if tls.is_some() { "mTLS" } else { "plain HTTP" };
+    tracing::info!(
+        target = "admin_api",
+        "admin API listening on {listen} ({scheme})"
+    );
+    if let Err(e) = serve(listener, shared_state, tls).await {
         tracing::warn!(target = "admin_api", "admin API exited: {e:#}");
     }
 }
 
-async fn serve(listener: TcpListener, shared_state: Arc<SharedState>) -> Result<()> {
+/// The accept loop; `tls = Some(_)` wraps every accepted stream in mTLS.
+pub(crate) async fn serve(
+    listener: TcpListener,
+    shared_state: Arc<SharedState>,
+    tls: Option<Arc<ControlTls>>,
+) -> Result<()> {
+    let acceptor = tls.map(|t| (tokio_rustls::TlsAcceptor::from(t.config.clone()), t));
     loop {
-        let (tcp, _peer) = listener.accept().await?;
+        let (tcp, peer) = listener.accept().await?;
         let state = shared_state.clone();
+        let acceptor = acceptor.clone();
         tokio::spawn(async move {
-            let svc = service_fn(move |req| {
-                let state = state.clone();
-                async move { Ok::<_, std::convert::Infallible>(route(req, state).await) }
-            });
-            if let Err(e) = http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(10))
-                .serve_connection(TokioIo::new(tcp), svc)
-                .await
-            {
-                tracing::debug!(target = "admin_api", "connection: {e}");
+            match acceptor {
+                Some((acc, tls)) => match acc.accept(tcp).await {
+                    // The client-name pin, before any HTTP is read.
+                    Ok(stream) if tls.peer_allowed(stream.get_ref().1) => {
+                        serve_conn(TokioIo::new(stream), state).await
+                    }
+                    Ok(_) => tracing::warn!(
+                        target = "admin_api",
+                        "admin client {peer} refused: its cert lacks the pinned DNS SAN"
+                    ),
+                    Err(e) => tracing::debug!(target = "admin_api", "tls handshake: {e}"),
+                },
+                None => serve_conn(TokioIo::new(tcp), state).await,
             }
         });
+    }
+}
+
+async fn serve_conn<I>(io: I, state: Arc<SharedState>)
+where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let svc = service_fn(move |req| {
+        let state = state.clone();
+        async move { Ok::<_, std::convert::Infallible>(route(req, state).await) }
+    });
+    if let Err(e) = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(10))
+        .serve_connection(io, svc)
+        .await
+    {
+        tracing::debug!(target = "admin_api", "connection: {e}");
     }
 }
 
@@ -628,7 +682,7 @@ mod tests {
         let st = Arc::new(SharedState::default());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/batching", listener.local_addr().unwrap());
-        tokio::spawn(serve(listener, st.clone()));
+        tokio::spawn(serve(listener, st.clone(), None));
         let post = |body: &'static str| reqwest::Client::new().post(&url).body(body).send();
 
         let resp = post(r#"{"forceSoleAckerBatching":true,"soleAckerBatchWindowMs":10}"#)

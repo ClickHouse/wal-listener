@@ -14,7 +14,7 @@
 mod routes;
 mod tls;
 
-pub(crate) use tls::control_tls_from;
+pub(crate) use tls::{ControlTls, admin_tls_from_env, control_tls_from};
 
 use std::sync::Arc;
 use std::time::Duration;
