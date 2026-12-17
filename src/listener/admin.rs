@@ -1,12 +1,11 @@
 //! The admin API — expected to be cluster-local and invoked by an actor who controls
 //! the lifecycle of the wal-listener.
-//! Served on WAL_LISTENER_ADMIN_API_PORT
 //!
-//! `GET /validate-shutdown` — may this receiver be moved? `GET /metrics` — Prometheus
-//! text for a node-local agent. `GET`/`POST /batching` — read or set fsync batching.
-//! `GET /healthz` — kubelet's probes. Plain HTTP: neither a scraper nor kubelet has a
-//! client cert. When configured, the same routes are also served over mTLS
-//! ([`api::admin_tls_from_env`]).
+//! Over mTLS on WAL_LISTENER_ADMIN_TLS_PORT ([`super::api::admin_tls_from_env`]):
+//! `GET /validate-shutdown` — may this receiver be moved? `GET`/`POST /batching` — read
+//! or set fsync batching. Both ports serve `GET /metrics` (Prometheus text for a
+//! node-local agent) and `GET /healthz` (kubelet's probes); WAL_LISTENER_ADMIN_API_PORT
+//! is plain HTTP because neither the scraper nor kubelet has a client cert.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -21,7 +20,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 
-use super::api::{self, ControlTls};
+use super::api::ControlTls;
 use super::replication::STATUS_UPDATE_INTERVAL;
 use super::{Batching, SharedState, process_ms};
 
@@ -210,8 +209,20 @@ wal_listener_fsync_us_total {fsync_us_total}
     )
 }
 
-async fn route(req: Request<Incoming>, state: Arc<SharedState>) -> Response<Full<Bytes>> {
+async fn route(
+    req: Request<Incoming>,
+    state: Arc<SharedState>,
+    admin_routes: bool,
+) -> Response<Full<Bytes>> {
     match (req.method(), req.uri().path()) {
+        // If this answers, the poller, disk manager and APIs are running.
+        (&Method::GET, "/healthz") => json(StatusCode::OK, serde_json::json!({})),
+        (&Method::GET, "/metrics") => Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
+            .body(Full::new(Bytes::from(render_metrics(&state, process_ms()))))
+            .expect("static response builds"),
+        _ if !admin_routes => json(StatusCode::NOT_FOUND, serde_json::json!({})),
         (&Method::GET, "/validate-shutdown") => {
             let v = evaluate_shutdown(&state, process_ms(), &StabilityThresholds::default());
             json(
@@ -225,13 +236,6 @@ async fn route(req: Request<Incoming>, state: Arc<SharedState>) -> Response<Full
         }
         (&Method::GET, "/batching") => json(StatusCode::OK, batching_json(state.batching())),
         (&Method::POST, "/batching") => set_batching(req, &state).await,
-        // If this answers, the poller, disk manager and APIs are running.
-        (&Method::GET, "/healthz") => json(StatusCode::OK, serde_json::json!({})),
-        (&Method::GET, "/metrics") => Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
-            .body(Full::new(Bytes::from(render_metrics(&state, process_ms()))))
-            .expect("static response builds"),
         _ => json(StatusCode::NOT_FOUND, serde_json::json!({})),
     }
 }
@@ -295,26 +299,20 @@ async fn set_batching(req: Request<Incoming>, state: &SharedState) -> Response<F
     json(StatusCode::OK, now)
 }
 
-/// Bind and serve the admin API, plain and (when configured) mTLS. Every failure is
-/// non-fatal: the receiver keeps acking WAL and the caller fails closed on an
-/// unanswered probe.
-pub(crate) async fn serve_admin_api(shared_state: Arc<SharedState>) {
+/// Bind and serve the admin API over mTLS, and its probes over plain HTTP. A bind
+/// failure is non-fatal: the receiver keeps acking WAL and the caller fails closed on
+/// an unanswered probe.
+pub(crate) async fn serve_admin_api(
+    shared_state: Arc<SharedState>,
+    tls_port: u16,
+    tls: Arc<ControlTls>,
+) {
     let plain_port = std::env::var("WAL_LISTENER_ADMIN_API_PORT")
         .ok()
         .and_then(|p| p.parse::<u16>().ok());
-    // Unlike the control API's, a bad admin TLS config is not fatal: a crash-looping
-    // receiver would drop a sync acker, while a missing port only blocks moves.
-    let (tls_port, tls) = match api::admin_tls_from_env() {
-        Ok(Some((port, tls))) => (Some(port), Some(tls)),
-        Ok(None) => (None, None),
-        Err(e) => {
-            tracing::warn!(target = "admin_api", "admin API mTLS off: {e:#}");
-            (None, None)
-        }
-    };
     tokio::join!(
         bind_and_serve(plain_port, None, shared_state.clone()),
-        bind_and_serve(tls_port, tls, shared_state),
+        bind_and_serve(Some(tls_port), Some(tls), shared_state),
     );
 }
 
@@ -342,16 +340,19 @@ async fn bind_and_serve(
         target = "admin_api",
         "admin API listening on {listen} ({scheme})"
     );
-    if let Err(e) = serve(listener, shared_state, tls).await {
+    let admin_routes = tls.is_some();
+    if let Err(e) = serve(listener, shared_state, tls, admin_routes).await {
         tracing::warn!(target = "admin_api", "admin API exited: {e:#}");
     }
 }
 
-/// The accept loop; `tls = Some(_)` wraps every accepted stream in mTLS.
+/// The accept loop; `tls = Some(_)` wraps every accepted stream in mTLS, and
+/// `admin_routes = false` serves only `/healthz` and `/metrics`.
 pub(crate) async fn serve(
     listener: TcpListener,
     shared_state: Arc<SharedState>,
     tls: Option<Arc<ControlTls>>,
+    admin_routes: bool,
 ) -> Result<()> {
     let acceptor = tls.map(|t| (tokio_rustls::TlsAcceptor::from(t.config.clone()), t));
     loop {
@@ -363,7 +364,7 @@ pub(crate) async fn serve(
                 Some((acc, tls)) => match acc.accept(tcp).await {
                     // The client-name pin, before any HTTP is read.
                     Ok(stream) if tls.peer_allowed(stream.get_ref().1) => {
-                        serve_conn(TokioIo::new(stream), state).await
+                        serve_conn(TokioIo::new(stream), state, admin_routes).await
                     }
                     Ok(_) => tracing::warn!(
                         target = "admin_api",
@@ -371,19 +372,19 @@ pub(crate) async fn serve(
                     ),
                     Err(e) => tracing::debug!(target = "admin_api", "tls handshake: {e}"),
                 },
-                None => serve_conn(TokioIo::new(tcp), state).await,
+                None => serve_conn(TokioIo::new(tcp), state, admin_routes).await,
             }
         });
     }
 }
 
-async fn serve_conn<I>(io: I, state: Arc<SharedState>)
+async fn serve_conn<I>(io: I, state: Arc<SharedState>, admin_routes: bool)
 where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
     let svc = service_fn(move |req| {
         let state = state.clone();
-        async move { Ok::<_, std::convert::Infallible>(route(req, state).await) }
+        async move { Ok::<_, std::convert::Infallible>(route(req, state, admin_routes).await) }
     });
     if let Err(e) = http1::Builder::new()
         .timer(TokioTimer::new())
@@ -677,12 +678,40 @@ mod tests {
         assert!(!is_streaming(&st, NOW, LIVENESS_MAX_MS));
     }
 
+    /// Plain HTTP serves only the probes; the admin routes are mTLS-only.
+    #[tokio::test]
+    async fn plain_http_serves_only_the_probes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(serve(
+            listener,
+            Arc::new(SharedState::default()),
+            None,
+            false,
+        ));
+        let status = |path: &str| {
+            let url = format!("{base}{path}");
+            async move { reqwest::get(url).await.unwrap().status() }
+        };
+        assert_eq!(status("/healthz").await, 200);
+        assert_eq!(status("/metrics").await, 200);
+        assert_eq!(status("/validate-shutdown").await, 404);
+        assert_eq!(status("/batching").await, 404);
+        let post = reqwest::Client::new()
+            .post(format!("{base}/batching"))
+            .body(r#"{"batchWindowMs":5}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post.status(), 404);
+    }
+
     #[tokio::test]
     async fn batching_updates_only_the_fields_sent() {
         let st = Arc::new(SharedState::default());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/batching", listener.local_addr().unwrap());
-        tokio::spawn(serve(listener, st.clone(), None));
+        tokio::spawn(serve(listener, st.clone(), None, true));
         let post = |body: &'static str| reqwest::Client::new().post(&url).body(body).send();
 
         let resp = post(r#"{"forceSoleAckerBatching":true,"soleAckerBatchWindowMs":10}"#)

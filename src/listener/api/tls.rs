@@ -158,30 +158,31 @@ const ADMIN_TLS_ENV: [&str; 5] = [
 ];
 
 /// Resolve the admin API's mTLS port and config; see [`admin_tls_from`].
-pub(crate) fn admin_tls_from_env() -> Result<Option<(u16, Arc<ControlTls>)>> {
+pub(crate) fn admin_tls_from_env() -> Result<(u16, Arc<ControlTls>)> {
     admin_tls_from(|var| std::env::var(var).ok())
 }
 
 /// The admin API's mTLS: the same checks as the control API (CA chain, clientAuth,
-/// DNS SAN pin) against its own CA, which the cluster issues. None of
-/// [`ADMIN_TLS_ENV`] set → `None` (no mTLS port); a partial set is an error.
-fn admin_tls_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<(u16, Arc<ControlTls>)>> {
-    let [port, cert, key, ca, name] =
-        ADMIN_TLS_ENV.map(|var| get(var).filter(|s: &String| !s.is_empty()));
-    match (port, cert, key, ca, name) {
-        (None, None, None, None, None) => Ok(None),
-        (Some(p), Some(c), Some(k), Some(a), Some(n)) => {
-            let port = p
-                .parse::<u16>()
-                .with_context(|| format!("{}={p:?}", ADMIN_TLS_ENV[0]))?;
-            let tls = ControlTls {
-                client_name: client_name(ADMIN_TLS_ENV[4], &n)?,
-                config: Arc::new(build_server_config(&c, &k, &a)?),
-            };
-            Ok(Some((port, Arc::new(tls))))
-        }
-        _ => bail!("admin-API mTLS needs all of {}", ADMIN_TLS_ENV.join(" / ")),
-    }
+/// DNS SAN pin) against its own CA, which the cluster issues. Every var in
+/// [`ADMIN_TLS_ENV`] is required; anything missing is a startup error.
+fn admin_tls_from(get: impl Fn(&str) -> Option<String>) -> Result<(u16, Arc<ControlTls>)> {
+    let require = |var: &str| {
+        get(var)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("the admin API requires mTLS: set {var}"))
+    };
+    let [port, cert, key, ca, name] = ADMIN_TLS_ENV;
+    let p = require(port)?;
+    let port = p.parse::<u16>().with_context(|| format!("{port}={p:?}"))?;
+    let tls = ControlTls {
+        client_name: client_name(name, &require(name)?)?,
+        config: Arc::new(build_server_config(
+            &require(cert)?,
+            &require(key)?,
+            &require(ca)?,
+        )?),
+    };
+    Ok((port, Arc::new(tls)))
 }
 
 #[cfg(test)]
@@ -593,11 +594,11 @@ mod tests {
         assert!(!tls.peer_allowed(&fresh), "no peer cert must be refused");
     }
 
-    /// The admin mTLS vars are all-or-nothing: none → no mTLS port, a partial set or a
-    /// bad port / client name → an error, the full set → the port and config.
+    /// Every admin mTLS var is required: none, a missing one, or a bad port / client name
+    /// is an error naming it; the full set → the port and config.
     #[test]
-    fn admin_tls_needs_every_var_or_none() {
-        assert!(admin_tls_from(|_| None).unwrap().is_none());
+    fn every_admin_tls_var_is_required() {
+        assert!(admin_tls_from(|_| None).is_err());
 
         let ca = gen_ca();
         let server = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -620,13 +621,14 @@ mod tests {
             move |var: &str| map.get(var).cloned().filter(|v| !v.is_empty())
         };
 
-        let (port, _) = admin_tls_from(env(&[])).unwrap().expect("full set");
+        let (port, _) = admin_tls_from(env(&[])).expect("full set");
         assert_eq!(port, 8446);
+        for missing in ADMIN_TLS_ENV {
+            let err = admin_tls_from(env(&[(missing, "")])).expect_err(missing);
+            assert!(err.to_string().contains(missing), "{err}");
+        }
         for (var, bad) in [
-            (ADMIN_TLS_ENV[0], ""),
             (ADMIN_TLS_ENV[0], "not-a-port"),
-            (ADMIN_TLS_ENV[2], ""),
-            (ADMIN_TLS_ENV[4], ""),
             (ADMIN_TLS_ENV[4], "10.0.0.5"),
         ] {
             assert!(
@@ -662,6 +664,7 @@ mod tests {
             listener,
             Arc::new(SharedState::default()),
             Some(Arc::new(tls)),
+            true,
         ));
 
         let good = client_leaf(&ca, "operator", &[CP_NAME]);

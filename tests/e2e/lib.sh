@@ -168,17 +168,20 @@ lsn_json() { jq -nc --arg l "$1" '{toLsn: $l}'; }
 
 jbody() { jq -r "$1" "$BODY"; }
 
-# Control API over mTLS presenting cert $1 (cp, repl, or none). Server cert carries
+# mTLS on port $1 presenting cert $2 (cp, repl, or none). Server cert carries
 # DNS:receiver, so --resolve keeps hostname verification
-ctl_as() {
+mtls_as() {
   _ctl_ip=$(ip_of receiver) || return
-  _ctl_cert=$1 _ctl_url=https://receiver:8444$3
-  _ctl_method=$2
-  shift 3
+  _ctl_port=$1 _ctl_cert=$2 _ctl_url=https://receiver:$1$4
+  _ctl_method=$3
+  shift 4
   [ "$_ctl_cert" = none ] || set -- --cert "$CERT/$_ctl_cert.crt" --key "$CERT/$_ctl_cert.key" "$@"
   curl -sS --max-time 5 -o "$BODY" -w '%{http_code}' --cacert "$CERT/ca.crt" \
-    --resolve "receiver:8444:$_ctl_ip" -X "$_ctl_method" "$_ctl_url" "$@"
+    --resolve "receiver:$_ctl_port:$_ctl_ip" -X "$_ctl_method" "$_ctl_url" "$@"
 }
+
+# Control API presenting cert $1
+ctl_as() { mtls_as 8444 "$@"; }
 
 ctl() { ctl_as cp "$@"; }
 
@@ -198,8 +201,15 @@ status_lsn() {
   [ "$(ctl GET /v1/status 2>/dev/null)" = 200 ] && jbody .lastAcceptedLsn
 }
 
-# Admin API, plain HTTP
+# Admin API over mTLS with the cp cert (the e2e pins the same SAN for both APIs)
 adm() {
+  _adm_path=$1
+  shift
+  mtls_as 8446 cp GET "$_adm_path" "$@"
+}
+
+# Admin API's plain-HTTP port, which serves only the probes
+adm_plain() {
   _adm_ip=$(ip_of receiver) || return
   _adm_path=$1
   shift

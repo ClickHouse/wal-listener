@@ -159,7 +159,14 @@ services:
       WAL_LISTENER_CONTROL_TLS_KEY: /etc/walg/tls/control-server.key
       WAL_LISTENER_CONTROL_CLIENT_CA: /etc/walg/tls/control-client.ca
       WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME: e2e.control.wal-listener.ubicloud.internal
-      # Admin API: plain HTTP, read-only, separate port from the mTLS control API.
+      # Admin API mTLS (required). The e2e reuses the control cert, the shared CA and the
+      # cp client's SAN; in a cluster the admin CA is separate.
+      WAL_LISTENER_ADMIN_TLS_PORT: "8446"
+      WAL_LISTENER_ADMIN_TLS_CERT: /etc/walg/tls/control-server.crt
+      WAL_LISTENER_ADMIN_TLS_KEY: /etc/walg/tls/control-server.key
+      WAL_LISTENER_ADMIN_CLIENT_CA: /etc/walg/tls/control-client.ca
+      WAL_LISTENER_ADMIN_CLIENT_SUBJECT_NAME: e2e.control.wal-listener.ubicloud.internal
+      # Plain HTTP for the probes only (/healthz, /metrics).
       WAL_LISTENER_ADMIN_API_PORT: "8445"
       # Small retention budget so the back-pressure / fallback can be tested
       # (128 MiB = 8 segments).
@@ -175,6 +182,7 @@ services:
     ports:
       - "8444"
       - "8445"
+      - "8446"
 
 volumes:
   certs:
