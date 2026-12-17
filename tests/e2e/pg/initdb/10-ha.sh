@@ -1,9 +1,9 @@
-#!/bin/bash
+#!/bin/sh
 # Runs once during the primary's initdb (as postgres, temp server up). Creates the
 # role the standby + receiver connect as, and opens pg_hba for them.
 #
 # For simplicity: `repl` is SUPERUSER.
-set -euo pipefail
+set -eu
 
 echo "10-ha.sh: creating repl role + arming the ANY-1 quorum"
 

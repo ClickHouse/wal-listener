@@ -1,7 +1,7 @@
 # wal-listener E2E: RustFS (S3) + a PG18 sync pair (primary + streaming
 # standby) + the wal-listener receiver, all on the same docker network.
 #
-# conftest.py builds the images before `docker compose up` (the receiver from the
+# run.sh builds the images before `docker compose up` (the receiver from the
 # production docker/Dockerfile + a procps overlay; a pg image with the walrus CLI), so
 # services reference tags only. Tests reach services by compose-network container IP.
 #
@@ -26,7 +26,7 @@ services:
       RUSTFS_ACCESS_KEY: walg
       RUSTFS_SECRET_KEY: walg-secret
       RUSTFS_VOLUMES: /data
-    # Ephemeral host ports (conftest resolves them) — this box/CI runners already use
+    # Ephemeral host ports (tests reach container IPs instead) — this box/CI runners already use
     # 5432/5433/9000, so fixed publishing collides.
     ports:
       - "9000"
@@ -101,7 +101,7 @@ services:
       PGSSLCERT: /etc/pg-tls/repl.crt
       PGSSLKEY: /etc/pg-tls/repl.key
     # pg_basebackup from primary (application_name=standby), then start in standby mode.
-    entrypoint: [ "/bin/bash", "/opt/e2e/standby-entrypoint.sh" ]
+    entrypoint: [ "/bin/sh", "/opt/e2e/standby-entrypoint.sh" ]
     ports:
       - "5432"
     healthcheck:

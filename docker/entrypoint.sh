@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/sh
 # wal-listener container entrypoint.
 #
 # Maps the parameters passed from the orchestrator to the libpq + walrus vars the binary
@@ -40,14 +40,15 @@
 #     WAL_LISTENER_CONTROL_CLIENT_SUBJECT_NAME — the DNS SAN of the control plane's 
 #     client cert.
 
-set -euo pipefail
+set -eu
 
 die() { echo "wal-listener-entrypoint: ERROR: $*" >&2; exit 1; }
 log() { echo "wal-listener-entrypoint: $*"; }
 
 # 1) Required env
 for var in WAL_LISTENER_PRIMARY_HOST WAL_LISTENER_PRIMARY_USER WAL_LISTENER_SLOT_NAME; do
-  [ -n "${!var:-}" ] || die "$var is required"
+  eval "val=\${$var:-}"
+  [ -n "$val" ] || die "$var is required"
 done
 
 # 2) Required certs: from PGSSLCERT/PGSSLKEY/PGSSLROOTCERT, else the default mount.
