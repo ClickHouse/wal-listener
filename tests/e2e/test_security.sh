@@ -24,7 +24,23 @@ test_control_accepts_the_pinned_san() {
   [ "$(jbody 'has("lastAcceptedLsn")')" = true ] || fail "$(cat "$BODY")"
 }
 
+# Admin API's mTLS port refuses a client with no cert, like the control API
+test_admin_rejects_missing_client_cert() {
+  ip_of receiver >/dev/null
+  if mtls_as 8446 none GET /validate-shutdown 2>/dev/null; then
+    fail "validate-shutdown served without a cert: $(cat "$BODY")"
+  fi
+}
+
+# Plain HTTP answers kubelet's probe but not the admin routes
+test_admin_plain_port_serves_only_the_probes() {
+  [ "$(adm_plain /healthz)" = 200 ] || fail "healthz: $(cat "$BODY")"
+  [ "$(adm_plain /validate-shutdown)" = 404 ] || fail "validate-shutdown: $(cat "$BODY")"
+}
+
 run_tests \
   test_control_rejects_a_trusted_cert_without_the_pinned_san \
   test_control_rejects_missing_client_cert \
-  test_control_accepts_the_pinned_san
+  test_control_accepts_the_pinned_san \
+  test_admin_rejects_missing_client_cert \
+  test_admin_plain_port_serves_only_the_probes
