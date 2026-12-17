@@ -31,3 +31,16 @@ def test_control_accepts_the_pinned_san(mtls_control):
     r = ok.get("/v1/status")
     assert r.status_code == 200
     assert "lastAcceptedLsn" in r.json()
+
+
+def test_admin_rejects_missing_client_cert(mtls_control):
+    """The admin API's mTLS port refuses a client with no cert, like the control API."""
+    anon = mtls_control(None, port=8446)
+    with pytest.raises(requests.exceptions.RequestException):
+        anon.get("/validate-shutdown")
+
+
+def test_admin_plain_port_serves_only_the_probes(admin_plain):
+    """Plain HTTP answers kubelet's probe but not the admin routes."""
+    assert admin_plain.get("/healthz").status_code == 200
+    assert admin_plain.get("/validate-shutdown").status_code == 404
