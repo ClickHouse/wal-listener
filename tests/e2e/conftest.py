@@ -396,10 +396,21 @@ def control(stack):
 
 @pytest.fixture
 def admin(stack):
-    """The receiver's admin API — plain HTTP on its own port, no client cert. Returns a
-    callable so the container address is re-resolved per request."""
+    """The receiver's admin API over mTLS, with the `cp` client cert (the e2e pins the
+    same SAN for both APIs)."""
+    out = CERT_DIR / "out"
     session = requests.Session()
-    return Control(lambda: f"http://{stack.receiver}:8445", session)
+    session.mount(
+        "https://",
+        _MtlsAdapter(str(out / "ca.crt"), str(out / "cp.crt"), str(out / "cp.key")),
+    )
+    return Control(lambda: f"https://{stack.receiver}:8446", session)
+
+
+@pytest.fixture
+def admin_plain(stack):
+    """The admin API's plain-HTTP port, which serves only the probes."""
+    return Control(lambda: f"http://{stack.receiver}:8445", requests.Session())
 
 
 @pytest.fixture
@@ -409,11 +420,11 @@ def mtls_control(stack):
     is a same-CA clientAuth cert without it; `mtls_control(None)` presents no client cert."""
     out = CERT_DIR / "out"
 
-    def make(cert_stem):
+    def make(cert_stem, port=8444):
         session = requests.Session()
         cert = str(out / f"{cert_stem}.crt") if cert_stem else None
         key = str(out / f"{cert_stem}.key") if cert_stem else None
         session.mount("https://", _MtlsAdapter(str(out / "ca.crt"), cert, key))
-        return Control(lambda: f"https://{stack.receiver}:8444", session)
+        return Control(lambda: f"https://{stack.receiver}:{port}", session)
 
     return make
