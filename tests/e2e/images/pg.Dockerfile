@@ -14,7 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN cargo install wal-rus --version 0.3.7 --bin walrus --root /usr/local
 
 # ---- pg: PostgreSQL 18 + the walrus archiver (archive_command / restore_command) ----
-FROM postgres:18-bookworm AS pg
+FROM postgres:19-bookworm AS pg
 COPY --from=builder /usr/local/bin/walrus /usr/local/bin/walrus
 # Bake the initdb hooks + standby entrypoint into the image. They're baked (not
 # bind-mounted) because this CI Docker daemon is a VM that won't share host paths
