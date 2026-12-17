@@ -1,9 +1,9 @@
-#!/bin/bash
+#!/bin/sh
 # Streaming-standby entrypoint: on first boot, base-backup from the primary and come
 # up in standby mode reporting application_name=standby (so PG counts it in
 # `synchronous_standby_names = ANY 1 (standby, receiver)`);
 
-set -euo pipefail
+set -eu
 
 if [ ! -s "$PGDATA/PG_VERSION" ]; then
   echo "standby: waiting for primary to accept connections..."
@@ -19,7 +19,7 @@ if [ ! -s "$PGDATA/PG_VERSION" ]; then
   chown postgres:postgres "$PGDATA"
   chmod 700 "$PGDATA"
   # -R writes primary_conninfo + standby.signal; PGAPPNAME records our quorum name.
-  gosu postgres bash -c 'PGAPPNAME=standby pg_basebackup -h primary -p 5432 -U repl \
+  gosu postgres sh -c 'PGAPPNAME=standby pg_basebackup -h primary -p 5432 -U repl \
       -D "$PGDATA" -R -X stream -c fast -P'
 
   # Configure primary connection

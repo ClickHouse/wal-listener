@@ -27,7 +27,7 @@ user `repl`, which `hostssl ... cert` maps from the CN.
 FORCE=1 ./gen-certs.sh    # regenerate
 ```
 
-`tests/e2e/conftest.py` runs this automatically before building images, then stages
+`tests/e2e/run.sh` runs this automatically before building images, then stages
 `out/` into the Docker build context. Because this daemon can't bind-mount host paths,
 the certs are **baked** into the images (pg → `/etc/pg-tls/`, receiver →
 `/etc/walg/tls/`) with per-image ownership + `0600` keys.

@@ -11,22 +11,16 @@ permissions:
 
 # End-to-end tests (tests/e2e): a docker-compose stack — RustFS (S3) + a PG18
 # synchronous pair (primary + streaming standby) + the wal-listener receiver — driven
-# by pytest.
+# by tests/e2e/run.sh.
 jobs:
   phase0:
-    runs-on: ubuntu-22.04
+    # curl >= 8.5 signs S3 requests RustFS accepts, 22.04 ships 7.81
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           path: wal-listener
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: '3.12'
-      - name: install harness deps
-        run: pip install -r wal-listener/tests/e2e/requirements.txt
-              
       - name: run E2E (build images, up stack, smoke + fault scenarios)
-        working-directory: wal-listener/tests/e2e
-        run: pytest -s
+        run: wal-listener/tests/e2e/run.sh

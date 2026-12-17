@@ -17,11 +17,6 @@ updates:
       actions:
         patterns: ["*"]
 
-  - package-ecosystem: pip
-    directory: /tests/e2e
-    schedule:
-      interval: weekly
-
   - package-ecosystem: docker
     directories:
       - /docker

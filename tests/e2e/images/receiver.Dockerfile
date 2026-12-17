@@ -1,6 +1,6 @@
 # E2E receiver image = the PRODUCTION receiver plus the one test-only need.
 #
-# conftest.py builds the production docker/Dockerfile first and tags it
+# run.sh builds the production docker/Dockerfile first and tags it
 # `walg-e2e/receiver-base:test`; the `receiver` target below layers on `procps` so the
 # crash test can `pkill` the receiver from inside the container (the pure production
 # image has no pkill). The binary + docker/entrypoint.sh come from the base unchanged,

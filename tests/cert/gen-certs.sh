@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Generate the E2E TLS material: a throwaway root CA, one PostgreSQL server cert
 # (shared by the primary + standby), one replication client cert (CN=repl, which
 # PostgreSQL `cert` auth maps to the repl role), the control API's server cert, and the
@@ -10,15 +10,15 @@
 # never reuse it for anything real.
 #
 # Usage: gen-certs.sh [OUTDIR]   (env: FORCE=1 to regenerate, DAYS=N validity)
-set -euo pipefail
+set -eu
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERE="$(cd "$(dirname "$0")" && pwd)"
 OUT="${1:-$HERE/out}"
 CNF="$HERE/openssl"
 DAYS="${DAYS:-3650}"
 
-if [[ "${FORCE:-0}" != "1" && -f "$OUT/ca.crt" && -f "$OUT/server.crt" \
-      && -f "$OUT/repl.crt" && -f "$OUT/control.crt" && -f "$OUT/cp.crt" ]] \
+if [ "${FORCE:-0}" != 1 ] && [ -f "$OUT/ca.crt" ] && [ -f "$OUT/server.crt" ] \
+   && [ -f "$OUT/repl.crt" ] && [ -f "$OUT/control.crt" ] && [ -f "$OUT/cp.crt" ] \
    && openssl x509 -in "$OUT/cp.crt" -noout -ext subjectAltName 2>/dev/null | grep -q DNS:; then
   echo "cert: reusing existing material in $OUT (FORCE=1 to regenerate)"
   exit 0
