@@ -21,3 +21,8 @@ USER root
 RUN apt-get update && apt-get install -y --no-install-recommends procps \
     && rm -rf /var/lib/apt/lists/*
 USER wallistener
+
+# receiver-cov: receiver running run.sh's E2E_COV_BIN. %m merges profiles across restarts
+FROM receiver AS receiver-cov
+COPY wal-listener /usr/bin/wal-listener
+ENV LLVM_PROFILE_FILE=/tmp/cov/%m.profraw

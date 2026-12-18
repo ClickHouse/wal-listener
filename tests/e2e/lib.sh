@@ -261,6 +261,11 @@ stack_up() {
 }
 
 stack_down() {
+  if [ -n "${E2E_PROF:-}" ]; then
+    # Profile is written on clean exit, SIGTERM gives one
+    dc stop -t 30 receiver
+    docker cp walg-e2e-receiver-1:/tmp/cov "$E2E_PROF/$(basename "$0" .sh)" || :
+  fi
   if [ "$1" -ne 0 ]; then
     for _svc in primary standby receiver minio; do
       printf '\n----- %s logs -----\n' "$_svc"
