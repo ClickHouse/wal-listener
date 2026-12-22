@@ -95,7 +95,7 @@ environment — there are no positional arguments. Run these steps:
   export WAL_LISTENER_TCP_USER_TIMEOUT_SECS=15   # a silent primary ends the stream after this
   export WAL_LISTENER_STAMP_DELAY_SECS=30        # stamp this long after the stream ends
   export WALG_LOG_LEVEL=info                     # or debug, or a tracing directive
-  export WAL_LISTENER_ADMIN_API_PORT=8445         # optional; off when unset
+  export WAL_LISTENER_ADMIN_API_PORT=8445         # /healthz + /metrics; off when unset
   ```
 - **Start the receiver** (it ensure-creates its slot and joins the quorum):
   ```sh
@@ -157,9 +157,10 @@ Port `WAL_LISTENER_CONTROL_PORT` (default 8444), mTLS. The client cert must chai
 
 ## Admin API
 
-Plain HTTP on `WAL_LISTENER_ADMIN_API_PORT`, only when it is set. The same routes are also
-served over mTLS on `WAL_LISTENER_ADMIN_TLS_PORT` when all five admin TLS vars are set; a
-partial set logs a warning and leaves the mTLS port off:
+mTLS on `WAL_LISTENER_ADMIN_TLS_PORT`. All five admin TLS vars are required; without any of
+them the listener exits at startup. The client cert must chain to
+`WAL_LISTENER_ADMIN_CLIENT_CA`, carry the clientAuth EKU, and carry the DNS SAN
+`WAL_LISTENER_ADMIN_CLIENT_SUBJECT_NAME`:
 
 ```sh
 export WAL_LISTENER_ADMIN_TLS_PORT=8446
@@ -174,6 +175,9 @@ export WAL_LISTENER_ADMIN_CLIENT_SUBJECT_NAME=operator.wal-listener.svc
 - `GET /healthz` — liveness.
 - `GET`/`POST /batching` — read or set fsync batching; see below.
 
+`/metrics` and `/healthz` are also served as plain HTTP on `WAL_LISTENER_ADMIN_API_PORT`, when
+it is set, for scrapers and kubelet, which have no client cert.
+
 ## Limiting disk IOPS on shared nodes
 
 The receiver batches WAL for 2 ms before each fsync while another standby is acking.
@@ -182,11 +186,12 @@ wait as little as possible, but a busy primary can then use much of a shared dis
 IOPS. Forcing batching keeps it batching as the sole acker too; each commit can then
 wait up to about twice the sole-acker window.
 
-Set it on the admin API (`WAL_LISTENER_ADMIN_API_PORT`); fields left out keep their
+Set it on the admin API (`WAL_LISTENER_ADMIN_TLS_PORT`); fields left out keep their
 value, and both windows must be 1-1000 ms:
 ```sh
-curl -d '{"forceSoleAckerBatching":true,"soleAckerBatchWindowMs":10}' \
-  http://listener:8445/batching
+curl --cacert admin-ca.crt --cert client.crt --key client.key \
+  -d '{"forceSoleAckerBatching":true,"soleAckerBatchWindowMs":10}' \
+  https://listener:8446/batching
 ```
 `GET /batching` returns all three values. They live in memory, so a restart goes back
 to the defaults: not forced, 2 ms and 2 ms.
