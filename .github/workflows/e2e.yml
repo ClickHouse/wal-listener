@@ -9,11 +9,68 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
 # End-to-end tests (tests/e2e): a docker-compose stack — RustFS (S3) + a PG18
 # synchronous pair (primary + streaming standby) + the wal-listener receiver — driven
 # by tests/e2e/run.sh.
 jobs:
+  # Unit test coverage, plus instrumented binary for e2e. Receiver image is bookworm,
+  # 22.04 glibc is older so binary runs there
+  cov-build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    # Coverage reads __llvm_cov sections, not DWARF. Shrinks binary artifact
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    outputs:
+      toolchain: ${{ steps.toolchain.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      # coverage-merge installs this exact version, profraw format follows LLVM
+      - name: Record toolchain
+        id: toolchain
+        run: echo "version=$(rustc --version | cut -d' ' -f2)" >>"$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-llvm-cov
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: cov
+      # Strip runner paths so reports merge by source file
+      - name: Unit tests + binary (instrumented)
+        run: |
+          eval "$(cargo llvm-cov show-env --sh)"
+          cargo llvm-cov clean --workspace
+          cargo test --locked
+          cargo llvm-cov report --lcov --output-path abs.lcov
+          sed "s|^SF:$GITHUB_WORKSPACE/|SF:|" abs.lcov >lcov.info
+          cargo build --bin wal-listener --locked
+          mkdir -p cov-out
+          cp "$CARGO_LLVM_COV_TARGET_DIR/debug/wal-listener" cov-out/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lcov-unit
+          path: lcov.info
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wal-listener-cov
+          path: cov-out/wal-listener
+          if-no-files-found: error
+          retention-days: 7
+
   phase0:
+    needs: cov-build
     # curl >= 8.5 signs S3 requests RustFS accepts, 22.04 ships 7.81
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -22,5 +79,96 @@ jobs:
         with:
           persist-credentials: false
           path: wal-listener
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wal-listener-cov
+          path: bin
       - name: run E2E (build images, up stack, smoke + fault scenarios)
-        run: wal-listener/tests/e2e/run.sh
+        env:
+          E2E_COV_BIN: ${{ github.workspace }}/bin/wal-listener
+          E2E_PROF: ${{ runner.temp }}/prof
+        run: |
+          mkdir -p "$E2E_PROF"
+          wal-listener/tests/e2e/run.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: cov-profraw-e2e
+          path: ${{ runner.temp }}/prof
+          # SIGKILLed receivers write no profile
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Combine line hits from unit tests and e2e. Reports whatever coverage exists
+  # after failures
+  coverage-merge:
+    needs: [cov-build, phase0]
+    if: ${{ !cancelled() }}
+    # genhtml --ignore-errors names need lcov 2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ needs.cov-build.outputs.toolchain || 'stable' }}
+          # llvm-profdata + llvm-cov for e2e profraw merge/export
+          components: llvm-tools-preview
+      - name: Fetch unit test coverage
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lcov-unit
+          path: lcov
+      - name: Fetch instrumented binary
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wal-listener-cov
+          path: cov
+      - name: Fetch e2e coverage profiles
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cov-profraw-e2e
+          path: profraw
+      - name: Merge coverage
+        run: |
+          set -euo pipefail
+          llvmbin="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin"
+          mkdir -p lcov profraw
+          find lcov -name lcov.info -type f >inputs.list
+          find profraw -name '*.profraw' -type f >profraw.list
+          if [ -f cov/wal-listener ] && [ -s profraw.list ]; then
+            "$llvmbin/llvm-profdata" merge -sparse --failure-mode=all -f profraw.list -o e2e.profdata
+            "$llvmbin/llvm-cov" export --instr-profile e2e.profdata --object cov/wal-listener \
+              --ignore-filename-regex '(/\.cargo/registry/|/rustc/|library/std/)' \
+              --format lcov | sed "s|^SF:$GITHUB_WORKSPACE/|SF:|" >e2e.lcov
+            echo e2e.lcov >>inputs.list
+            echo "merged e2e coverage ($(wc -l <profraw.list) profiles)"
+          else
+            echo "::warning::no coverage profiles from e2e"
+          fi
+          [ -s inputs.list ] || { echo "::error::no coverage inputs"; exit 1; }
+          sed 's/^/input: /' inputs.list
+          xargs awk -f ci/lcov_merge.awk <inputs.list >merged.lcov
+          awk -F'[:,]' '/^SF:/ { f = $2 } /^DA:/ && $3 == 0 { print f ":" $2 }' merged.lcov >missed.txt
+          awk -F: '/^LH:/{h+=$2} /^LF:/{f+=$2} END{printf "merged line coverage: %d/%d = %.2f%%\n",h,f,100*h/f}' merged.lcov
+          cut -d: -f1 missed.txt | uniq -c | sort -rn
+      - name: Install genhtml
+        run: sudo apt-get update && sudo apt-get install -y lcov
+      - name: Coverage HTML (merged)
+        run: |
+          genhtml merged.lcov --output-directory html \
+            --title 'wal-listener merged coverage' \
+            --legend --quiet --ignore-errors inconsistent,unmapped
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-merged
+          path: |
+            merged.lcov
+            html
+          if-no-files-found: error
+          retention-days: 30
