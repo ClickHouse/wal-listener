@@ -212,7 +212,7 @@ wal_listener_fsync_us_total {fsync_us_total}
 async fn route(
     req: Request<Incoming>,
     state: Arc<SharedState>,
-    admin_routes: bool,
+    disable_mtls: bool,
 ) -> Response<Full<Bytes>> {
     match (req.method(), req.uri().path()) {
         // If this answers, the poller, disk manager and APIs are running.
@@ -222,7 +222,7 @@ async fn route(
             .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
             .body(Full::new(Bytes::from(render_metrics(&state, process_ms()))))
             .expect("static response builds"),
-        _ if !admin_routes => json(StatusCode::NOT_FOUND, serde_json::json!({})),
+        _ if disable_mtls => json(StatusCode::NOT_FOUND, serde_json::json!({})),
         (&Method::GET, "/validate-shutdown") => {
             let v = evaluate_shutdown(&state, process_ms(), &StabilityThresholds::default());
             json(
@@ -340,19 +340,19 @@ async fn bind_and_serve(
         target = "admin_api",
         "admin API listening on {listen} ({scheme})"
     );
-    let admin_routes = tls.is_some();
-    if let Err(e) = serve(listener, shared_state, tls, admin_routes).await {
+    let disable_mtls = tls.is_none();
+    if let Err(e) = serve(listener, shared_state, tls, disable_mtls).await {
         tracing::warn!(target = "admin_api", "admin API exited: {e:#}");
     }
 }
 
 /// The accept loop; `tls = Some(_)` wraps every accepted stream in mTLS, and
-/// `admin_routes = false` serves only `/healthz` and `/metrics`.
+/// `disable_mtls = true` serves only `/healthz` and `/metrics`.
 pub(crate) async fn serve(
     listener: TcpListener,
     shared_state: Arc<SharedState>,
     tls: Option<Arc<ControlTls>>,
-    admin_routes: bool,
+    disable_mtls: bool,
 ) -> Result<()> {
     let acceptor = tls.map(|t| (tokio_rustls::TlsAcceptor::from(t.config.clone()), t));
     loop {
@@ -364,7 +364,7 @@ pub(crate) async fn serve(
                 Some((acc, tls)) => match acc.accept(tcp).await {
                     // The client-name pin, before any HTTP is read.
                     Ok(stream) if tls.peer_allowed(stream.get_ref().1) => {
-                        serve_conn(TokioIo::new(stream), state, admin_routes).await
+                        serve_conn(TokioIo::new(stream), state, disable_mtls).await
                     }
                     Ok(_) => tracing::warn!(
                         target = "admin_api",
@@ -372,19 +372,19 @@ pub(crate) async fn serve(
                     ),
                     Err(e) => tracing::debug!(target = "admin_api", "tls handshake: {e}"),
                 },
-                None => serve_conn(TokioIo::new(tcp), state, admin_routes).await,
+                None => serve_conn(TokioIo::new(tcp), state, disable_mtls).await,
             }
         });
     }
 }
 
-async fn serve_conn<I>(io: I, state: Arc<SharedState>, admin_routes: bool)
+async fn serve_conn<I>(io: I, state: Arc<SharedState>, disable_mtls: bool)
 where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
     let svc = service_fn(move |req| {
         let state = state.clone();
-        async move { Ok::<_, std::convert::Infallible>(route(req, state, admin_routes).await) }
+        async move { Ok::<_, std::convert::Infallible>(route(req, state, disable_mtls).await) }
     });
     if let Err(e) = http1::Builder::new()
         .timer(TokioTimer::new())
@@ -687,7 +687,7 @@ mod tests {
             listener,
             Arc::new(SharedState::default()),
             None,
-            false,
+            true,
         ));
         let status = |path: &str| {
             let url = format!("{base}{path}");
@@ -711,7 +711,8 @@ mod tests {
         let st = Arc::new(SharedState::default());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/batching", listener.local_addr().unwrap());
-        tokio::spawn(serve(listener, st.clone(), None, true));
+        // Plain HTTP with the admin routes, so the test needs no certs.
+        tokio::spawn(serve(listener, st.clone(), None, false));
         let post = |body: &'static str| reqwest::Client::new().post(&url).body(body).send();
 
         let resp = post(r#"{"forceSoleAckerBatching":true,"soleAckerBatchWindowMs":10}"#)

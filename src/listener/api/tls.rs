@@ -664,7 +664,7 @@ mod tests {
             listener,
             Arc::new(SharedState::default()),
             Some(Arc::new(tls)),
-            true,
+            false,
         ));
 
         let good = client_leaf(&ca, "operator", &[CP_NAME]);
