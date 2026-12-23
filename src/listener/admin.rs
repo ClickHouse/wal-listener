@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use anyhow::Result;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
@@ -342,9 +341,7 @@ async fn bind_and_serve(
         target = "admin_api",
         "admin API listening on {listen} ({scheme})"
     );
-    if let Err(e) = serve(listener, shared_state, tls).await {
-        tracing::warn!(target = "admin_api", "admin API exited: {e:#}");
-    }
+    serve(listener, shared_state, tls).await;
 }
 
 /// The accept loop; `tls = Some(_)` wraps every accepted stream in mTLS.
@@ -352,10 +349,10 @@ pub(crate) async fn serve(
     listener: TcpListener,
     shared_state: Arc<SharedState>,
     tls: Option<Arc<ControlTls>>,
-) -> Result<()> {
+) {
     let acceptor = tls.map(|t| (tokio_rustls::TlsAcceptor::from(t.config.clone()), t));
     loop {
-        let (tcp, peer) = listener.accept().await?;
+        let (tcp, peer) = api::accept(&listener, "admin_api").await;
         let state = shared_state.clone();
         let acceptor = acceptor.clone();
         tokio::spawn(async move {

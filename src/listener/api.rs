@@ -16,16 +16,18 @@ mod tls;
 
 pub(crate) use tls::{ControlTls, admin_tls_from_env, control_tls_from};
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 use super::{SharedState, Uploader};
+
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 /// What the API serves — the controller's shared state and (when the DR-tail lane
 /// is enabled) the uploader (which owns the retained-partials dir).
@@ -76,8 +78,20 @@ pub(crate) async fn serve_api(
         uploader,
         prev_instance_stamp_frontier,
     });
-    if let Err(e) = serve(listener, state, tls).await {
-        tracing::warn!(target = "sync_replica_api", "control API exited: {e:#}");
+    serve(listener, state, tls).await;
+}
+
+/// Accept next connection, retrying errors: running out of fds or a client aborting
+/// its connection must not end the API
+pub(crate) async fn accept(listener: &TcpListener, target: &str) -> (TcpStream, SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(conn) => return conn,
+            Err(e) => {
+                tracing::warn!(target, "accept: {e}");
+                tokio::time::sleep(ACCEPT_RETRY).await;
+            }
+        }
     }
 }
 
@@ -85,14 +99,10 @@ pub(crate) async fn serve_api(
 /// is dropped. One detached connection task each; HTTP/1 with a 10s header-read
 /// timeout. Every accepted stream is wrapped in mTLS. Kept as a separate helper
 /// (from [`serve_api`]) so tests can inject an ephemeral listener + test TLS.
-async fn serve(
-    listener: TcpListener,
-    state: Arc<ApiState>,
-    tls: Arc<tls::ControlTls>,
-) -> Result<()> {
+async fn serve(listener: TcpListener, state: Arc<ApiState>, tls: Arc<tls::ControlTls>) {
     let acceptor = tokio_rustls::TlsAcceptor::from(tls.config.clone());
     loop {
-        let (tcp, peer) = listener.accept().await?;
+        let (tcp, peer) = accept(&listener, "sync_replica_api").await;
         let state = state.clone();
         let (acceptor, tls) = (acceptor.clone(), tls.clone());
         tokio::spawn(async move {
@@ -127,5 +137,37 @@ where
         .await
     {
         tracing::debug!(target = "sync_replica_api", "connection: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn accept_survives_errors() {
+        // accept fails with EINVAL until socket listens
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        socket.bind(&any.into()).unwrap();
+        let listener = TcpListener::from_std(socket.try_clone().unwrap().into()).unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(listener.accept().await.is_err());
+
+        let connect = async {
+            tokio::time::sleep(ACCEPT_RETRY / 2).await;
+            socket.listen(1).unwrap();
+            TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap()
+        };
+        let ((_, peer), client) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(accept(&listener, "sync_replica_api"), connect)
+        })
+        .await
+        .unwrap();
+        assert_eq!(peer, client.local_addr().unwrap());
     }
 }
