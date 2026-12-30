@@ -7,6 +7,10 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
+    ignore:
+      # Must match version postgres-protocol exposes in its public API
+      - dependency-name: fallible-iterator
+        versions: [">=0.3"]
 
   # Keeps the commit SHAs that the workflows pin their actions to up to date.
   - package-ecosystem: github-actions
