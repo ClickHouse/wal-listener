@@ -25,7 +25,7 @@ walrus = { package = "wal-rus", version = "0.6", default-features = false, featu
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "fs", "io-util", "io-std", "net", "signal", "sync", "time"] }
 bytes = "1"
 postgres-protocol = "0.6"
-fallible-iterator = "0.2"
+fallible-iterator = "0.3"
 # Safe SIGINT/SIGTERM handling: registers a handler that sets an AtomicBool the
 # tokio-free receive loop polls (replaces a hand-rolled `unsafe` sigaction).
 signal-hook = "0.4"
