@@ -25,9 +25,10 @@ pub(crate) async fn run(
     tcp_user_timeout_secs: u64,
     stamp_delay_secs: u64,
 ) -> Result<()> {
-    // Control-API mTLS initialization
+    // Control- and admin-API mTLS initialization
     let control_tls =
         api::control_tls_from(|var| std::env::var(var).ok()).context("control API TLS")?;
+    let (admin_tls_port, admin_tls) = api::admin_tls_from_env().context("admin API TLS")?;
 
     // Shared services.
     let shared_state = Arc::new(SharedState::default());
@@ -112,7 +113,11 @@ pub(crate) async fn run(
         prev_instance_stamp_frontier,
         control_tls,
     ));
-    let admin_api = tokio::spawn(admin::serve_admin_api(shared_state.clone()));
+    let admin_api = tokio::spawn(admin::serve_admin_api(
+        shared_state.clone(),
+        admin_tls_port,
+        admin_tls,
+    ));
     let stamper = {
         let (uploader, shared_state) = (uploader.clone(), shared_state.clone());
         tokio::spawn(async move { uploader.run_stamper(&shared_state).await })
